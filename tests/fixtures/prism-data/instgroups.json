@@ -1,0 +1,10 @@
+{
+  "formatVersion": "1",
+  "groups": {
+    "Modded": {
+      "hidden": false,
+      "icon": "",
+      "instances": ["fabric-1.21.4"]
+    }
+  }
+}

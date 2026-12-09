@@ -1,0 +1,6 @@
+node_modules/
+dist/
+*.log
+!tests/fixtures/**/*.log
+.env
+.env.*

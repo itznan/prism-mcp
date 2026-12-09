@@ -1,0 +1,61 @@
+{
+  "formatVersion": 3,
+  "accounts": [
+    {
+      "type": "MSA",
+      "active": true,
+      "msa-client-id": "FAKE_MSA_CLIENT_ID_456",
+      "msa": {
+        "iat": 1700000000,
+        "exp": 1700003600,
+        "token": "FAKE_MSA_ACCESS_TOKEN_XYZ",
+        "refresh_token": "FAKE_MSA_REFRESH_TOKEN_ABC"
+      },
+      "utoken": {
+        "token": "FAKE_UTOKEN_789"
+      },
+      "xrp-mc": {
+        "token": "FAKE_XRP_TOKEN_DEF"
+      },
+      "ygg": {
+        "iat": 1700000000,
+        "exp": 1700086400,
+        "token": "FAKE_YGG_SESSION_TOKEN_123"
+      },
+      "profile": {
+        "id": "deadbeef000011112222333344445555",
+        "name": "BuilderSteve",
+        "skin": {
+          "id": "skin1",
+          "url": "https://textures.minecraft.net/texture/fake",
+          "variant": "CLASSIC"
+        },
+        "capes": []
+      },
+      "entitlement": {
+        "ownsMinecraft": true,
+        "canPlayMinecraft": true
+      }
+    },
+    {
+      "type": "Offline",
+      "ygg": {
+        "token": "0",
+        "extra": {
+          "clientToken": "FAKE_OFFLINE_CLIENT_TOKEN_000",
+          "userName": "OfflineAlex"
+        }
+      },
+      "profile": {
+        "id": "aaaa1111bbbb2222cccc3333dddd4444",
+        "name": "OfflineAlex",
+        "skin": {
+          "id": "",
+          "url": "",
+          "variant": ""
+        },
+        "capes": []
+      }
+    }
+  ]
+}

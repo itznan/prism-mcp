@@ -1,0 +1,16 @@
+{
+  "formatVersion": 1,
+  "name": "Intermediary Mappings",
+  "uid": "net.fabricmc.intermediary",
+  "versions": [
+    {
+      "recommended": true,
+      "releaseTime": "2026-09-15T11:23:02+00:00",
+      "requires": [{ "equals": "26.3", "uid": "net.minecraft" }],
+      "sha256": "a0b1c2d3",
+      "type": "release",
+      "version": "26.3",
+      "volatile": true
+    }
+  ]
+}

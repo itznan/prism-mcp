@@ -1,0 +1,23 @@
+{
+  "formatVersion": 1,
+  "name": "Minecraft",
+  "uid": "net.minecraft",
+  "versions": [
+    {
+      "recommended": true,
+      "releaseTime": "2026-12-08T09:55:40+00:00",
+      "requires": [{ "suggests": "3.4.3-mojang", "uid": "org.lwjgl3" }],
+      "sha256": "265f98d12dd7ad48f60dcfe335df94236d3e689e63e3671fc52151807f88b9c9",
+      "type": "release",
+      "version": "26.4"
+    },
+    {
+      "recommended": false,
+      "releaseTime": "2026-12-07T15:21:27+00:00",
+      "requires": [{ "suggests": "3.4.3-mojang", "uid": "org.lwjgl3" }],
+      "sha256": "58dcd3767a7f4719cb3c78accb7d384a3445db0d11b22f62e6e7ac21f902df14",
+      "type": "snapshot",
+      "version": "26.4-rc-2"
+    }
+  ]
+}

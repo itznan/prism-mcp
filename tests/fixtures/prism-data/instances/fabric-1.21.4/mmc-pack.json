@@ -1,0 +1,16 @@
+{
+  "formatVersion": 1,
+  "components": [
+    {
+      "uid": "net.minecraft",
+      "version": "1.21.4",
+      "important": true,
+      "cachedName": "Minecraft"
+    },
+    {
+      "uid": "net.fabricmc.fabric-loader",
+      "version": "0.16.10",
+      "cachedName": "Fabric Loader"
+    }
+  ]
+}

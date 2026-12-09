@@ -1,0 +1,27 @@
+{
+  "hits": [
+    {
+      "project_id": "AANobbMI",
+      "project_type": "mod",
+      "all_project_types": ["mod"],
+      "slug": "sodium",
+      "author": "jellysquid3",
+      "title": "Sodium",
+      "description": "A high-performance rendering engine replacement for Minecraft, which greatly improves frame rates and reduces micro-stutter.",
+      "categories": ["fabric", "neoforge", "optimization", "quilt"],
+      "display_categories": ["fabric", "neoforge", "optimization", "quilt"],
+      "versions": [
+        "1.20.1", "1.20.4", "1.20.6", "1.21", "1.21.1", "1.21.10", "1.21.11",
+        "1.21.2", "1.21.3", "1.21.4", "26.1", "26.2", "26.3", "26.4", "26.4-rc-2"
+      ],
+      "downloads": 261814688,
+      "follows": 43424,
+      "latest_version": "c3YkZvne",
+      "client_side": "required",
+      "server_side": "unsupported"
+    }
+  ],
+  "offset": 0,
+  "limit": 1,
+  "total_hits": 37
+}

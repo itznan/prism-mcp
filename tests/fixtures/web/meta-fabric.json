@@ -1,0 +1,16 @@
+{
+  "formatVersion": 1,
+  "name": "Fabric Loader",
+  "uid": "net.fabricmc.fabric-loader",
+  "versions": [
+    {
+      "conflicts": [{ "uid": "net.neoforged" }, { "uid": "net.minecraftforge" }],
+      "recommended": true,
+      "releaseTime": "2026-10-19T19:02:12+00:00",
+      "requires": [{ "uid": "net.fabricmc.intermediary" }],
+      "sha256": "9de3fb32c885dbeeacac01a81377a410d0774f615b761e48887fba23c8ff144b",
+      "type": "release",
+      "version": "0.20.1"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+---- Minecraft Crash Report ----
+// Don't do that.
+
+Time: 2026-12-01 10:00:00
+Description: Initializing game
+
+java.lang.RuntimeException: Synthetic test crash
+	at com.example.Mod.init(Mod.java:42)

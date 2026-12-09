@@ -1,0 +1,8 @@
+name = "Complementary"
+filename = "Complementary.zip"
+side = "client"
+
+[update]
+[update.modrinth]
+mod-id = "HVnmMxH1"
+version = "verShader1"

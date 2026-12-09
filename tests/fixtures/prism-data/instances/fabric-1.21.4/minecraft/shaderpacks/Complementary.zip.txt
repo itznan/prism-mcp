@@ -1,0 +1,2 @@
+# Iris shader settings
+shadowMapResolution=2048

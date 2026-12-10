@@ -41,49 +41,85 @@ async function createInMemoryClient(allowExtraDirs = false): Promise<{ client: C
 }
 
 describe("read-only MCP tools against fixture data dir", () => {
-  it("lists all 19 tools with expected readOnly, destructive, and idempotent annotations", async () => {
+  it("lists all registered tools with expected readOnly, destructive, and idempotent annotations", async () => {
     const { client, close } = await createInMemoryClient();
     try {
       const listed = await client.listTools();
       const names = listed.tools.map((t) => t.name).sort();
       expect(names).toEqual([
+        "check_mod_updates",
+        "copy_instance",
         "create_instance",
         "delete_instance",
         "delete_mod",
+        "export_mod_list",
+        "export_modpack",
         "get_instance",
         "get_instance_logs",
+        "get_instance_notes",
         "get_launch_status",
         "import_modpack",
+        "install_datapack",
         "install_mod",
         "launch_instance",
         "list_accounts",
+        "list_datapacks",
         "list_game_versions",
+        "list_instance_groups",
         "list_instances",
         "list_java_installs",
+        "list_mod_configs",
         "list_mods",
         "list_resourcepacks",
         "list_shaderpacks",
+        "list_trashed_instances",
         "list_worlds",
+        "manage_instance_groups",
+        "manage_mod_metadata",
+        "read_mod_config",
+        "rename_instance",
+        "restore_instance",
         "search_mods",
+        "set_mod_update_lock",
         "toggle_mod",
+        "update_instance_notes",
+        "update_mod",
+        "write_mod_config",
       ]);
 
       const writeTools = new Set([
+        "copy_instance",
         "create_instance",
         "delete_instance",
         "delete_mod",
+        "export_modpack",
         "import_modpack",
+        "install_datapack",
         "install_mod",
         "launch_instance",
+        "manage_instance_groups",
+        "manage_mod_metadata",
+        "rename_instance",
+        "restore_instance",
+        "set_mod_update_lock",
         "toggle_mod",
+        "update_instance_notes",
+        "update_mod",
+        "write_mod_config",
       ]);
       const destructiveTools = new Set(["delete_instance", "delete_mod"]);
+      const idempotentWriteTools = new Set([
+        "set_mod_update_lock",
+        "toggle_mod",
+        "update_instance_notes",
+        "write_mod_config",
+      ]);
 
       for (const tool of listed.tools) {
         if (writeTools.has(tool.name)) {
           expect(tool.annotations?.readOnlyHint).toBe(false);
           expect(tool.annotations?.destructiveHint).toBe(destructiveTools.has(tool.name));
-          expect(tool.annotations?.idempotentHint).toBe(tool.name === "toggle_mod");
+          expect(tool.annotations?.idempotentHint).toBe(idempotentWriteTools.has(tool.name));
         } else {
           expect(tool.annotations?.readOnlyHint).toBe(true);
           expect(tool.annotations?.destructiveHint).toBe(false);

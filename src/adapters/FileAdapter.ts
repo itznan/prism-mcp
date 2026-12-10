@@ -2,9 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { parse as parseToml } from "smol-toml";
 import { PrismConfig } from "../config.js";
 import { PrismMcpError } from "../errors.js";
-import { getIniMap, getIniValue, parseIni, serializeIni, setIniValue } from "../parsers/ini.js";
+import { getIniMap, getIniValue, parseIni, removeIniKeys, serializeIni, setIniValue } from "../parsers/ini.js";
 import {
   extractInstanceVersions,
   KnownModLoader,
@@ -12,7 +13,7 @@ import {
   parseMmcPack,
   serializeMmcPack,
 } from "../parsers/mmcPack.js";
-import { readEmbeddedModMetadata, readPackMcmeta } from "../parsers/modArchive.js";
+import { buildZipBuffer, inspectZipArchive, readEmbeddedModMetadata, readPackMcmeta } from "../parsers/modArchive.js";
 import { parseLevelDat, WorldGameType } from "../parsers/nbt.js";
 import {
   derivePackwizSlug,
@@ -20,9 +21,23 @@ import {
   PackwizIndexMeta,
   parsePackwizToml,
   serializeModrinthPackwizToml,
+  setPackwizTomlLockUpdate,
 } from "../parsers/packwiz.js";
 import { assertWithinRoots } from "../safety/pathGuard.js";
 import { redactConfigEntries, redactLogText } from "../safety/secretGuard.js";
+
+export interface TrashedInstanceEntry {
+  trash_id: string;
+  trash_path: string;
+  original_id: string;
+  name: string;
+  uuid: string | null;
+  mc_version: string | null;
+  loader: KnownModLoader;
+  loader_version: string | null;
+  deleted_at: string;
+  deleted_ms: number;
+}
 
 export interface InstanceDirEntry {
   dir: string;
@@ -42,6 +57,35 @@ export interface InstanceSummary {
   total_played_sec: number;
   root_type: "primary" | "extra_dir";
   readonly: boolean;
+}
+
+export type ModFolderKind = "mods" | "coremods" | "nilmods" | "resourcepacks" | "shaderpacks" | "datapacks";
+export type DownloadableFolderKind = "mods" | "resourcepacks" | "shaderpacks" | "datapacks";
+
+const MAX_CONFIG_READ_BYTES = 1024 * 1024;
+const ALLOWED_MOD_CONFIG_EXTENSIONS = new Set([
+  ".toml",
+  ".json",
+  ".json5",
+  ".cfg",
+  ".properties",
+  ".yaml",
+  ".yml",
+]);
+
+export interface ModConfigFileEntry {
+  relative_path: string;
+  extension: string;
+  size_bytes: number;
+  modified_ms: number;
+}
+
+export interface InstanceGroupEntry {
+  name: string;
+  hidden: boolean;
+  icon: string;
+  instances: string[];
+  instance_count: number;
 }
 
 export interface DiscoveredInstance {
@@ -98,6 +142,7 @@ export interface ModEntry {
   platform?: "modrinth" | "curseforge";
   project_id?: string;
   version_id?: string;
+  lock_update?: boolean;
 }
 
 export interface ResourcePackEntry {
@@ -111,6 +156,7 @@ export interface ResourcePackEntry {
   platform?: "modrinth" | "curseforge";
   project_id?: string;
   version_id?: string;
+  lock_update?: boolean;
 }
 
 export interface ShaderPackEntry {
@@ -122,6 +168,7 @@ export interface ShaderPackEntry {
   platform?: "modrinth" | "curseforge";
   project_id?: string;
   version_id?: string;
+  lock_update?: boolean;
 }
 
 export interface JavaInstallRecord {
@@ -139,6 +186,15 @@ export interface JavaInstallsSummary {
   configured_java_path: string | null;
   pinned_javas: Record<string, string>;
   installs: JavaInstallRecord[];
+}
+
+export interface PackwizEntryRecord {
+  metadataPath: string;
+  metadataFilename: string;
+  slug: string;
+  meta: PackwizIndexMeta;
+  installedFilename: string | null;
+  enabled: boolean;
 }
 
 export interface WorldEntry {
@@ -344,6 +400,46 @@ export class FileAdapter {
     return map;
   }
 
+  private readInstanceMetadataDir(dirPath: string): {
+    configMap: Record<string, string>;
+    components: MmcComponent[];
+    versions: { mcVersion: string | null; loader: KnownModLoader; loaderVersion: string | null };
+  } | null {
+    const cfgPath = path.join(dirPath, "instance.cfg");
+    if (!fs.existsSync(cfgPath) || !fs.statSync(cfgPath).isFile()) return null;
+
+    let configMap: Record<string, string>;
+    try {
+      configMap = getIniMap(parseIni(fs.readFileSync(cfgPath, "utf8")), "General");
+    } catch {
+      return null;
+    }
+
+    const instType = configMap.InstanceType ?? "";
+    if (instType !== "" && instType !== "OneSix") {
+      return null;
+    }
+
+    let components: MmcComponent[] = [];
+    let versions = {
+      mcVersion: null as string | null,
+      loader: "none" as KnownModLoader,
+      loaderVersion: null as string | null,
+    };
+    const packPath = path.join(dirPath, "mmc-pack.json");
+    if (fs.existsSync(packPath)) {
+      try {
+        const pack = parseMmcPack(fs.readFileSync(packPath, "utf8"));
+        components = pack.components;
+        versions = extractInstanceVersions(pack);
+      } catch {
+        // Keep instance discoverable even if mmc-pack.json is missing/malformed
+      }
+    }
+
+    return { configMap, components, versions };
+  }
+
   discoverInstances(): DiscoveredInstance[] {
     const instDirs = this.getInstanceDirs();
     const primaryDir = instDirs[0].dir;
@@ -383,36 +479,12 @@ export class FileAdapter {
         }
         if (!isDir) continue;
 
-        const cfgPath = path.join(candidateRoot, "instance.cfg");
-        if (!fs.existsSync(cfgPath)) continue;
-
         const id = entry.name;
         if (seenIds.has(id)) continue;
 
-        let configMap: Record<string, string>;
-        try {
-          configMap = getIniMap(parseIni(fs.readFileSync(cfgPath, "utf8")), "General");
-        } catch {
-          continue;
-        }
-
-        const instType = configMap.InstanceType ?? "";
-        if (instType !== "" && instType !== "OneSix") {
-          continue;
-        }
-
-        let components: MmcComponent[] = [];
-        let versions = { mcVersion: null as string | null, loader: "none" as KnownModLoader, loaderVersion: null as string | null };
-        const packPath = path.join(candidateRoot, "mmc-pack.json");
-        if (fs.existsSync(packPath)) {
-          try {
-            const pack = parseMmcPack(fs.readFileSync(packPath, "utf8"));
-            components = pack.components;
-            versions = extractInstanceVersions(pack);
-          } catch {
-            // Keep instance discoverable even if mmc-pack.json is missing/malformed
-          }
-        }
+        const parsed = this.readInstanceMetadataDir(candidateRoot);
+        if (!parsed) continue;
+        const { configMap, components, versions } = parsed;
 
         seenIds.add(id);
         const managedPack = configMap.ManagedPack === "true";
@@ -628,6 +700,7 @@ export class FileAdapter {
           if (pw?.provider) modItem.platform = pw.provider;
           if (pw?.projectId) modItem.project_id = pw.projectId;
           if (pw?.versionId) modItem.version_id = pw.versionId;
+          if (pw) modItem.lock_update = pw.lockUpdate === true;
           return modItem;
         })
       );
@@ -775,9 +848,14 @@ export class FileAdapter {
         throw new PrismMcpError("PATH_TRAVERSAL", `Log file path '${requestedFile}' must be relative.`);
       }
 
+      if (cleanReq.includes("\0") || cleanReq.split(/[\\/]/).includes("..")) {
+        throw new PrismMcpError("PATH_TRAVERSAL", `Log file path '${requestedFile}' must not contain '..' or null bytes.`);
+      }
+
       if (logType === "launcher") {
         const stripped = cleanReq.replace(/^(?:launcher|logs)[\\/]+/i, "");
-        const candidate = assertWithinRoots(path.resolve(appLogsDir, stripped), [appLogsDir]);
+        const safeName = this.assertSafeSingleSegment(stripped, "launcher log filename");
+        const candidate = assertWithinRoots(path.resolve(appLogsDir, safeName), [appLogsDir]);
         this.assertReadPath(candidate);
         if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
           throw new PrismMcpError(
@@ -790,11 +868,19 @@ export class FileAdapter {
       }
 
       if (logType === "crash_report") {
-        const stripped = cleanReq.replace(/^crash-reports[\\/]+/i, "");
-        const isHsErr = /^hs_err_pid.*\.(?:log|txt)$/i.test(stripped);
+        const hasCrashPrefix = /^crash-reports[\\/]+/i.test(cleanReq);
+        const stripped = hasCrashPrefix ? cleanReq.replace(/^crash-reports[\\/]+/i, "") : cleanReq;
+        const isHsErr = !hasCrashPrefix && /^hs_err_pid[^\\/]*\.(?:log|txt)$/i.test(stripped);
+        if (!hasCrashPrefix && !isHsErr && /^hs_err_pid/i.test(stripped)) {
+          throw new PrismMcpError(
+            "PATH_TRAVERSAL",
+            `hs_err log '${requestedFile}' must be a plain filename without directory traversal.`
+          );
+        }
+        const safeName = this.assertSafeSingleSegment(stripped, "crash report filename");
         const candidate = isHsErr
-          ? assertWithinRoots(path.resolve(inst.gameRoot, stripped), [inst.gameRoot])
-          : assertWithinRoots(path.resolve(crashDir, stripped), [crashDir]);
+          ? assertWithinRoots(path.resolve(inst.gameRoot, safeName), [inst.gameRoot])
+          : assertWithinRoots(path.resolve(crashDir, safeName), [crashDir]);
         this.assertReadPath(candidate);
         if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
           throw new PrismMcpError(
@@ -809,22 +895,32 @@ export class FileAdapter {
         };
       }
 
-      // logType === "latest": allow logs/*, crash-reports/*, or hs_err_pid*.log
+      // logType === "latest": allow logs/*, crash-reports/*, or plain hs_err_pid*.log
       const normalized = cleanReq.replace(/\\/g, "/");
       let candidate: string;
       let displayPath: string;
       if (normalized.startsWith("crash-reports/")) {
-        candidate = assertWithinRoots(path.resolve(inst.gameRoot, normalized), [crashDir]);
-        displayPath = normalized;
+        const safeName = this.assertSafeSingleSegment(normalized.slice("crash-reports/".length), "crash report filename");
+        candidate = assertWithinRoots(path.resolve(crashDir, safeName), [crashDir]);
+        displayPath = `crash-reports/${safeName}`;
       } else if (normalized.startsWith("logs/")) {
-        candidate = assertWithinRoots(path.resolve(inst.gameRoot, normalized), [logsDir]);
-        displayPath = normalized;
-      } else if (/^hs_err_pid.*\.(?:log|txt)$/i.test(normalized)) {
-        candidate = assertWithinRoots(path.resolve(inst.gameRoot, normalized), [inst.gameRoot]);
-        displayPath = normalized;
+        const safeName = this.assertSafeSingleSegment(normalized.slice("logs/".length), "log filename");
+        candidate = assertWithinRoots(path.resolve(logsDir, safeName), [logsDir]);
+        displayPath = `logs/${safeName}`;
+      } else if (/^hs_err_pid/i.test(normalized)) {
+        if (!/^hs_err_pid[^\\/]*\.(?:log|txt)$/i.test(cleanReq)) {
+          throw new PrismMcpError(
+            "PATH_TRAVERSAL",
+            `hs_err log '${requestedFile}' must be a plain filename without directory traversal.`
+          );
+        }
+        const safeName = this.assertSafeSingleSegment(cleanReq, "hs_err log filename");
+        candidate = assertWithinRoots(path.resolve(inst.gameRoot, safeName), [inst.gameRoot]);
+        displayPath = safeName;
       } else {
-        candidate = assertWithinRoots(path.resolve(logsDir, normalized), [logsDir]);
-        displayPath = `logs/${normalized}`;
+        const safeName = this.assertSafeSingleSegment(cleanReq, "log filename");
+        candidate = assertWithinRoots(path.resolve(logsDir, safeName), [logsDir]);
+        displayPath = `logs/${safeName}`;
       }
       this.assertReadPath(candidate);
       if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
@@ -996,18 +1092,105 @@ export class FileAdapter {
     };
   }
 
+  private listHintForFolder(folder: ModFolderKind): string {
+    if (folder === "resourcepacks") return "Call list_resourcepacks to inspect filenames.";
+    if (folder === "shaderpacks") return "Call list_shaderpacks to inspect filenames.";
+    if (folder === "datapacks") return "Call list_datapacks to inspect filenames.";
+    return "Call list_mods to inspect filenames.";
+  }
+
+  private resolveFolderTarget(
+    inst: DiscoveredInstance,
+    folder: ModFolderKind,
+    world?: string
+  ): {
+    targetDir: string;
+    folderLabel: string;
+    scope?: "global" | "world";
+    worldFolder?: string;
+    globalEnabled?: boolean;
+  } {
+    const trimmedWorld = world?.trim();
+    if (trimmedWorld) {
+      if (folder !== "datapacks") {
+        throw new PrismMcpError("INVALID_ARGS", "The 'world' parameter is only valid for datapacks.");
+      }
+      const cleanWorld = this.assertSafeSingleSegment(trimmedWorld, "world");
+      const savesDir = path.join(inst.gameRoot, "saves");
+      const worldDir = this.assertReadPath(assertWithinRoots(path.join(savesDir, cleanWorld), [savesDir]));
+      if (!fs.existsSync(worldDir) || !fs.statSync(worldDir).isDirectory()) {
+        throw new PrismMcpError(
+          "WORLD_NOT_FOUND",
+          `World '${cleanWorld}' not found in instance '${inst.summary.id}'.`,
+          "Call list_worlds to see available world folder names."
+        );
+      }
+      const targetDir = path.join(worldDir, "datapacks");
+      this.assertReadPath(targetDir);
+      return {
+        targetDir,
+        folderLabel: `saves/${cleanWorld}/datapacks`,
+        scope: "world",
+        worldFolder: cleanWorld,
+      };
+    }
+
+    if (folder === "datapacks") {
+      const rawRel = inst.configMap.GlobalDataPacksPath?.trim() || "";
+      const targetDir = rawRel
+        ? assertWithinRoots(path.resolve(inst.gameRoot, rawRel), [inst.gameRoot])
+        : path.join(inst.gameRoot, "datapacks");
+      this.assertReadPath(targetDir);
+      const rel = path.relative(inst.gameRoot, targetDir).replace(/\\/g, "/");
+      return {
+        targetDir,
+        folderLabel: rel || "datapacks",
+        scope: "global",
+        globalEnabled: inst.configMap.GlobalDataPacksEnabled?.toLowerCase() === "true",
+      };
+    }
+
+    const targetDir = path.join(inst.gameRoot, folder);
+    this.assertReadPath(targetDir);
+    return { targetDir, folderLabel: folder };
+  }
+
+  resolveDatapackTarget(
+    instanceId: string,
+    world?: string
+  ): {
+    inst: DiscoveredInstance;
+    targetDir: string;
+    folderLabel: string;
+    scope: "global" | "world";
+    worldFolder?: string;
+    globalEnabled?: boolean;
+  } {
+    const inst = this.resolveInstance(instanceId);
+    const resolved = this.resolveFolderTarget(inst, "datapacks", world);
+    return {
+      inst,
+      targetDir: resolved.targetDir,
+      folderLabel: resolved.folderLabel,
+      scope: resolved.scope ?? "global",
+      worldFolder: resolved.worldFolder,
+      globalEnabled: resolved.globalEnabled,
+    };
+  }
+
   private async listPackFolder(
     instanceId: string,
-    folder: "resourcepacks" | "shaderpacks",
-    options: { enabledOnly?: boolean; search?: string } = {}
+    folder: "resourcepacks" | "shaderpacks" | "datapacks",
+    options: { enabledOnly?: boolean; search?: string; world?: string } = {}
   ): Promise<ResourcePackEntry[]> {
     const inst = this.resolveInstance(instanceId);
-    const packDir = path.join(inst.gameRoot, folder);
+    const resolved = this.resolveFolderTarget(inst, folder, options.world);
+    const packDir = resolved.targetDir;
     this.assertReadPath(packDir);
     if (!fs.existsSync(packDir)) return [];
 
-    // Shaderpacks store *.pw.toml directly in shaderpacks/; resourcepacks use .index/
-    const indexDir = folder === "shaderpacks" ? packDir : path.join(packDir, ".index");
+    // Shaderpacks store *.pw.toml directly in shaderpacks/; resourcepacks & datapacks use .index/
+    const indexDir = this.getPackwizIndexDir(packDir, folder);
     const indexByFile = this.loadPackwizIndexMap(indexDir);
     const entries = fs
       .readdirSync(packDir, { withFileTypes: true })
@@ -1031,7 +1214,7 @@ export class FileAdapter {
           const fullPath = path.join(packDir, entry.name);
           const stat = fs.statSync(fullPath);
 
-          const mcmeta = folder === "resourcepacks" ? await readPackMcmeta(fullPath, isDir) : null;
+          const mcmeta = folder === "resourcepacks" || folder === "datapacks" ? await readPackMcmeta(fullPath, isDir) : null;
           const displayName = pw?.name ?? strippedExt;
 
           if (searchLower) {
@@ -1051,6 +1234,7 @@ export class FileAdapter {
           if (pw?.provider) item.platform = pw.provider;
           if (pw?.projectId) item.project_id = pw.projectId;
           if (pw?.versionId) item.version_id = pw.versionId;
+          if (pw) item.lock_update = pw.lockUpdate === true;
           return item;
         })
       );
@@ -1076,6 +1260,31 @@ export class FileAdapter {
   ): Promise<ShaderPackEntry[]> {
     const items = await this.listPackFolder(instanceId, "shaderpacks", options);
     return items.map(({ pack_format: _pf, description: _d, ...rest }) => rest);
+  }
+
+  async listDataPacks(
+    instanceId: string,
+    options: { world?: string; enabledOnly?: boolean; search?: string } = {}
+  ): Promise<{
+    instance_id: string;
+    scope: "global" | "world";
+    world: string | null;
+    global_datapacks_enabled: boolean | null;
+    datapacks_dir: string;
+    folder_label: string;
+    datapacks: ResourcePackEntry[];
+  }> {
+    const target = this.resolveDatapackTarget(instanceId, options.world);
+    const items = await this.listPackFolder(target.inst.summary.id, "datapacks", options);
+    return {
+      instance_id: target.inst.summary.id,
+      scope: target.scope,
+      world: target.worldFolder ?? null,
+      global_datapacks_enabled: target.globalEnabled ?? null,
+      datapacks_dir: target.targetDir,
+      folder_label: target.folderLabel,
+      datapacks: items,
+    };
   }
 
   private parseJavaReleaseFile(homeDir: string): { version?: string; implementor?: string; arch?: string } {
@@ -1264,33 +1473,37 @@ export class FileAdapter {
     }
   }
 
-  private renameIntoTrash(sourcePath: string, trashDestPath: string): void {
+  private movePathSafely(sourcePath: string, destPath: string, actionLabel: string): void {
     this.assertWritePath(sourcePath);
-    this.assertWritePath(trashDestPath);
-    fs.mkdirSync(path.dirname(trashDestPath), { recursive: true });
+    this.assertWritePath(destPath);
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
     try {
-      fs.renameSync(sourcePath, trashDestPath);
+      fs.renameSync(sourcePath, destPath);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "EXDEV") {
         throw new PrismMcpError(
           "CROSS_FILESYSTEM_TRASH",
-          `Cannot move '${sourcePath}' to trash '${trashDestPath}' across filesystems (EXDEV).`,
-          "Keep InstanceDir on the same filesystem as PRISM_DATA_DIR or pass permanent=true with confirm_name."
+          `Cannot ${actionLabel} '${sourcePath}' -> '${destPath}' across filesystems (EXDEV).`,
+          "Keep InstanceDir on the same filesystem as PRISM_DATA_DIR."
         );
       }
       if (code === "EBUSY" || code === "EPERM" || code === "EACCES") {
         throw new PrismMcpError(
           "FILE_LOCKED",
-          `Failed to move '${sourcePath}' to trash (${code}): file or folder may be locked by a running game or Prism process.`,
+          `Failed to ${actionLabel} '${sourcePath}' (${code}): file or folder may be locked by a running game or Prism process.`,
           "Close Minecraft / Prism Launcher and retry."
         );
       }
       throw new PrismMcpError(
         "FILESYSTEM_ERROR",
-        `Failed moving '${sourcePath}' to '${trashDestPath}': ${err instanceof Error ? err.message : String(err)}`
+        `Failed to ${actionLabel} '${sourcePath}' -> '${destPath}': ${err instanceof Error ? err.message : String(err)}`
       );
     }
+  }
+
+  private renameIntoTrash(sourcePath: string, trashDestPath: string): void {
+    this.movePathSafely(sourcePath, trashDestPath, "move to trash");
   }
 
   private allocateTrashDir(labelName: string): string {
@@ -1311,7 +1524,8 @@ export class FileAdapter {
     instanceId: string,
     filename: string,
     action: "enable" | "disable" | "toggle" = "toggle",
-    folder: "mods" | "coremods" | "nilmods" | "resourcepacks" | "shaderpacks" = "mods"
+    folder: ModFolderKind = "mods",
+    world?: string
   ): {
     instance_id: string;
     folder: string;
@@ -1325,7 +1539,8 @@ export class FileAdapter {
     const inst = this.resolveInstance(instanceId);
     this.assertInstanceWritable(inst);
     const cleanName = this.assertSafeSingleSegment(filename, "filename");
-    const targetDir = path.join(inst.gameRoot, folder);
+    const resolved = this.resolveFolderTarget(inst, folder, world);
+    const targetDir = resolved.targetDir;
     this.assertWritePath(targetDir);
 
     const oldPath = this.assertWritePath(path.join(targetDir, cleanName));
@@ -1335,7 +1550,7 @@ export class FileAdapter {
       throw new PrismMcpError(
         "FILE_NOT_FOUND",
         `File '${cleanName}' not found in '${targetDir}'.`,
-        altExists ? `Did you mean '${altName}'?` : `Call list_${folder === "resourcepacks" ? "resourcepacks" : folder === "shaderpacks" ? "shaderpacks" : "mods"} to inspect filenames.`
+        altExists ? `Did you mean '${altName}'?` : this.listHintForFolder(folder)
       );
     }
 
@@ -1346,7 +1561,7 @@ export class FileAdapter {
     if ((wantEnabled && !currentlyDisabled) || (!wantEnabled && currentlyDisabled)) {
       return {
         instance_id: inst.summary.id,
-        folder,
+        folder: resolved.folderLabel,
         old_filename: cleanName,
         new_filename: cleanName,
         old_path: oldPath,
@@ -1381,7 +1596,7 @@ export class FileAdapter {
 
     return {
       instance_id: inst.summary.id,
-      folder,
+      folder: resolved.folderLabel,
       old_filename: cleanName,
       new_filename: newFilename,
       old_path: oldPath,
@@ -1393,14 +1608,150 @@ export class FileAdapter {
 
   getPackwizIndexDir(
     targetDir: string,
-    folder: "mods" | "coremods" | "nilmods" | "resourcepacks" | "shaderpacks"
+    folder: ModFolderKind
   ): string {
     return folder === "shaderpacks" ? targetDir : path.join(targetDir, ".index");
   }
 
+  setPackwizLockUpdate(options: {
+    instanceId: string;
+    folder: ModFolderKind;
+    world?: string;
+    filename: string;
+    action: "lock" | "unlock" | "toggle";
+    dryRun?: boolean;
+  }): {
+    dry_run: boolean;
+    changed: boolean;
+    instance_id: string;
+    folder: string;
+    metadata_path: string;
+    filename: string | null;
+    previous_locked: boolean;
+    locked: boolean;
+  } {
+    const inst = this.resolveInstance(options.instanceId);
+    this.assertInstanceWritable(inst);
+    const resolved = this.resolveFolderTarget(inst, options.folder, options.world);
+    const targetDir = resolved.targetDir;
+    this.assertWritePath(targetDir);
+
+    const needle = options.filename.trim();
+    const entries = this.listPackwizEntries(targetDir, options.folder);
+    const matched = entries.find(
+      (e) => e.installedFilename === needle || e.meta.filename === needle || e.slug === needle
+    );
+    if (!matched) {
+      throw new PrismMcpError(
+        "MOD_METADATA_NOT_FOUND",
+        `No Packwiz .pw.toml metadata matching '${options.filename}' found in '${resolved.folderLabel}'.`,
+        this.listHintForFolder(options.folder)
+      );
+    }
+
+    this.assertWritePath(matched.metadataPath);
+    const prevLocked = matched.meta.lockUpdate === true;
+    const nextLocked = options.action === "lock" ? true : options.action === "unlock" ? false : !prevLocked;
+    const changed = prevLocked !== nextLocked;
+
+    if (!(options.dryRun ?? true) && changed) {
+      const updatedToml = setPackwizTomlLockUpdate(fs.readFileSync(matched.metadataPath, "utf8"), nextLocked);
+      const tmpPath = this.assertWritePath(
+        path.join(path.dirname(matched.metadataPath), `.${matched.metadataFilename}.${crypto.randomUUID()}.tmp`)
+      );
+      try {
+        fs.writeFileSync(tmpPath, updatedToml, "utf8");
+        fs.renameSync(tmpPath, matched.metadataPath);
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+
+    return {
+      dry_run: options.dryRun ?? true,
+      changed,
+      instance_id: inst.summary.id,
+      folder: resolved.folderLabel,
+      metadata_path: matched.metadataPath,
+      filename: matched.installedFilename ?? matched.meta.filename ?? null,
+      previous_locked: prevLocked,
+      locked: nextLocked,
+    };
+  }
+
+  resetPackwizMetadata(options: {
+    instanceId: string;
+    folder: ModFolderKind;
+    world?: string;
+    filename: string;
+    dryRun?: boolean;
+  }): {
+    dry_run: boolean;
+    reset: boolean;
+    instance_id: string;
+    folder: string;
+    original_metadata_paths: string[];
+    trash_paths: string[];
+  } {
+    const inst = this.resolveInstance(options.instanceId);
+    this.assertInstanceWritable(inst);
+    const resolved = this.resolveFolderTarget(inst, options.folder, options.world);
+    const targetDir = resolved.targetDir;
+    this.assertWritePath(targetDir);
+
+    const needle = options.filename.trim();
+    const entries = this.listPackwizEntries(targetDir, options.folder);
+    const matched = entries.filter(
+      (e) => e.installedFilename === needle || e.meta.filename === needle || e.slug === needle
+    );
+    if (matched.length === 0) {
+      throw new PrismMcpError(
+        "MOD_METADATA_NOT_FOUND",
+        `No Packwiz .pw.toml metadata matching '${options.filename}' found in '${resolved.folderLabel}'.`
+      );
+    }
+
+    const dryRun = options.dryRun ?? true;
+    const origPaths = matched.map((m) => this.assertWritePath(m.metadataPath));
+
+    if (dryRun) {
+      const plannedDir = path.join(this.config.dataDir, ".prism-mcp-trash", `<ISO-timestamp>-${derivePackwizSlug(needle)}-meta`);
+      return {
+        dry_run: true,
+        reset: false,
+        instance_id: inst.summary.id,
+        folder: resolved.folderLabel,
+        original_metadata_paths: origPaths,
+        trash_paths: matched.map((m) => path.join(plannedDir, m.metadataFilename)),
+      };
+    }
+
+    const trashDir = this.allocateTrashDir(`${derivePackwizSlug(needle)}-meta`);
+    const trashPaths: string[] = [];
+    for (const m of matched) {
+      const dest = this.assertWritePath(path.join(trashDir, m.metadataFilename));
+      this.renameIntoTrash(m.metadataPath, dest);
+      trashPaths.push(dest);
+    }
+
+    return {
+      dry_run: false,
+      reset: true,
+      instance_id: inst.summary.id,
+      folder: resolved.folderLabel,
+      original_metadata_paths: origPaths,
+      trash_paths: trashPaths,
+    };
+  }
+
   writePackwizModrinthMetadata(options: {
     targetDir: string;
-    folder: "mods" | "coremods" | "nilmods" | "resourcepacks" | "shaderpacks";
+    folder: ModFolderKind;
     slug: string;
     entry: ModrinthPackwizWriteInput;
   }): string {
@@ -1445,9 +1796,94 @@ export class FileAdapter {
     return finalPath;
   }
 
+  listPackwizEntries(
+    targetDir: string,
+    folder: ModFolderKind
+  ): PackwizEntryRecord[] {
+    this.assertReadPath(targetDir);
+    const indexDir = this.getPackwizIndexDir(targetDir, folder);
+    if (!fs.existsSync(indexDir)) return [];
+
+    const out: PackwizEntryRecord[] = [];
+    for (const f of fs.readdirSync(indexDir, { withFileTypes: true })) {
+      if (!f.isFile() || !f.name.endsWith(".pw.toml")) continue;
+      const full = path.join(indexDir, f.name);
+      try {
+        const meta = parsePackwizToml(fs.readFileSync(full, "utf8"));
+        if (!meta) continue;
+        let installedFilename: string | null = null;
+        let enabled = true;
+        if (meta.filename) {
+          const safeBase = this.assertSafeSingleSegment(meta.filename, "packwiz filename");
+          if (fs.existsSync(path.join(targetDir, safeBase))) {
+            installedFilename = safeBase;
+            enabled = true;
+          } else if (fs.existsSync(path.join(targetDir, `${safeBase}.disabled`))) {
+            installedFilename = `${safeBase}.disabled`;
+            enabled = false;
+          }
+        }
+        out.push({
+          metadataPath: full,
+          metadataFilename: f.name,
+          slug: f.name.replace(/\.pw\.toml$/i, ""),
+          meta,
+          installedFilename,
+          enabled,
+        });
+      } catch {
+        // Ignore unreadable or invalid .pw.toml files
+      }
+    }
+    out.sort((a, b) => a.slug.localeCompare(b.slug));
+    return out;
+  }
+
+  findInstalledFilesForProject(
+    targetDir: string,
+    folder: ModFolderKind,
+    projectId: string,
+    targetFilename?: string
+  ): string[] {
+    this.assertWritePath(targetDir);
+    if (!fs.existsSync(targetDir)) return [];
+
+    const matched = new Set<string>();
+    const indexDir = this.getPackwizIndexDir(targetDir, folder);
+    if (fs.existsSync(indexDir)) {
+      for (const f of fs.readdirSync(indexDir, { withFileTypes: true })) {
+        if (!f.isFile() || !f.name.endsWith(".pw.toml")) continue;
+        const full = path.join(indexDir, f.name);
+        try {
+          const meta = parsePackwizToml(fs.readFileSync(full, "utf8"));
+          if (meta?.provider === "modrinth" && meta.projectId === projectId && meta.filename) {
+            const baseFile = this.assertSafeSingleSegment(meta.filename, "packwiz filename");
+            for (const candidate of [baseFile, `${baseFile}.disabled`]) {
+              const candidatePath = this.assertWritePath(path.join(targetDir, candidate));
+              if (fs.existsSync(candidatePath)) {
+                matched.add(candidate);
+              }
+            }
+          }
+        } catch {
+          // Ignore invalid or unsafe .pw.toml entries
+        }
+      }
+    }
+
+    if (targetFilename) {
+      const safeTarget = this.assertSafeSingleSegment(targetFilename, "target filename");
+      if (fs.existsSync(this.assertWritePath(path.join(targetDir, safeTarget)))) {
+        matched.add(safeTarget);
+      }
+    }
+
+    return Array.from(matched).sort();
+  }
+
   private findAssociatedPackwizFiles(
     targetDir: string,
-    folder: "mods" | "coremods" | "nilmods" | "resourcepacks" | "shaderpacks",
+    folder: ModFolderKind,
     filename: string
   ): string[] {
     const enabledName = filename.endsWith(".disabled") ? filename.slice(0, -9) : filename;
@@ -1474,7 +1910,8 @@ export class FileAdapter {
     instanceId: string,
     filename: string,
     options: {
-      folder?: "mods" | "coremods" | "nilmods" | "resourcepacks" | "shaderpacks";
+      folder?: ModFolderKind;
+      world?: string;
       dryRun?: boolean;
       permanent?: boolean;
       confirmName?: string;
@@ -1496,7 +1933,8 @@ export class FileAdapter {
     const inst = this.resolveInstance(instanceId);
     this.assertInstanceWritable(inst);
     const cleanName = this.assertSafeSingleSegment(filename, "filename");
-    const targetDir = path.join(inst.gameRoot, folder);
+    const resolved = this.resolveFolderTarget(inst, folder, options.world);
+    const targetDir = resolved.targetDir;
     this.assertWritePath(targetDir);
 
     const sourcePath = this.assertWritePath(path.join(targetDir, cleanName));
@@ -1504,11 +1942,11 @@ export class FileAdapter {
       throw new PrismMcpError(
         "FILE_NOT_FOUND",
         `File '${cleanName}' not found in '${targetDir}'.`,
-        "Call list_mods / list_resourcepacks / list_shaderpacks to see exact filenames."
+        this.listHintForFolder(folder)
       );
     }
     const stat = fs.statSync(sourcePath);
-    if (folder !== "resourcepacks" && folder !== "shaderpacks" && !stat.isFile()) {
+    if (folder !== "resourcepacks" && folder !== "shaderpacks" && folder !== "datapacks" && !stat.isFile()) {
       throw new PrismMcpError("INVALID_TARGET", `'${sourcePath}' is not a mod file.`);
     }
 
@@ -1540,7 +1978,7 @@ export class FileAdapter {
         deleted: false,
         permanent: false,
         instance_id: inst.summary.id,
-        folder,
+        folder: resolved.folderLabel,
         original_path: sourcePath,
         trash_path: path.join(plannedTrashDir, cleanName),
         deleted_metadata: metaFiles,
@@ -1558,7 +1996,7 @@ export class FileAdapter {
         deleted: true,
         permanent: true,
         instance_id: inst.summary.id,
-        folder,
+        folder: resolved.folderLabel,
         original_path: sourcePath,
         deleted_metadata: metaFiles,
       };
@@ -1581,10 +2019,162 @@ export class FileAdapter {
       deleted: true,
       permanent: false,
       instance_id: inst.summary.id,
-      folder,
+      folder: resolved.folderLabel,
       original_path: sourcePath,
       trash_path: trashTarget,
       deleted_metadata: movedMeta,
+    };
+  }
+
+  async installLocalDatapack(options: {
+    instanceId: string;
+    world?: string;
+    localPath: string;
+    replace?: boolean;
+    dryRun?: boolean;
+  }): Promise<{
+    dry_run: boolean;
+    installed: boolean;
+    source_type: "local";
+    instance_id: string;
+    scope: "global" | "world";
+    world: string | null;
+    global_datapacks_enabled: boolean | null;
+    folder: string;
+    source_path: string;
+    target_path: string;
+    filename: string;
+    size_bytes: number;
+    sha512: string;
+    pack_format?: number;
+    description?: string;
+    existing_files: string[];
+    trashed_files?: Array<{ original_path: string; trash_path?: string; trashed_metadata: string[] }>;
+  }> {
+    const target = this.resolveDatapackTarget(options.instanceId, options.world);
+    this.assertInstanceWritable(target.inst);
+    this.assertWritePath(target.targetDir);
+
+    const srcTrimmed = options.localPath.trim();
+    const resolvedLocal = path.isAbsolute(srcTrimmed)
+      ? path.resolve(srcTrimmed)
+      : path.resolve(this.config.dataDir, srcTrimmed);
+    const safeSourcePath = this.assertReadPath(resolvedLocal);
+    if (!fs.existsSync(safeSourcePath) || !fs.statSync(safeSourcePath).isFile()) {
+      throw new PrismMcpError("FILE_NOT_FOUND", `Local datapack archive '${safeSourcePath}' not found.`);
+    }
+
+    const safeFilename = this.assertSafeSingleSegment(path.basename(safeSourcePath), "datapack filename");
+    if (!safeFilename.toLowerCase().endsWith(".zip")) {
+      throw new PrismMcpError(
+        "INVALID_DATAPACK",
+        `Local datapack '${safeFilename}' must be a .zip archive.`
+      );
+    }
+
+    // Validate zip structure and path traversal / symlinks, then verify pack.mcmeta
+    await inspectZipArchive(safeSourcePath, (entryPath) => entryPath === "pack.mcmeta");
+    const mcmeta = await readPackMcmeta(safeSourcePath, false);
+    if (!mcmeta) {
+      throw new PrismMcpError(
+        "INVALID_DATAPACK",
+        `Local archive '${safeFilename}' does not contain a valid pack.mcmeta.`
+      );
+    }
+
+    const buf = fs.readFileSync(safeSourcePath);
+    const sha512 = crypto.createHash("sha512").update(buf).digest("hex");
+    const targetPath = this.assertWritePath(path.join(target.targetDir, safeFilename));
+    const existingFiles: string[] = [];
+    for (const candidate of [safeFilename, `${safeFilename}.disabled`]) {
+      const p = this.assertWritePath(path.join(target.targetDir, candidate));
+      if (fs.existsSync(p)) existingFiles.push(candidate);
+    }
+
+    const dryRun = options.dryRun ?? true;
+    const replace = options.replace ?? false;
+    if (!dryRun && existingFiles.length > 0 && !replace) {
+      throw new PrismMcpError(
+        "FILE_EXISTS",
+        `Datapack '${existingFiles.join(", ")}' already exists in '${target.targetDir}'.`,
+        "Pass replace=true to move old file(s) to trash and install the replacement."
+      );
+    }
+
+    if (dryRun) {
+      return {
+        dry_run: true,
+        installed: false,
+        source_type: "local",
+        instance_id: target.inst.summary.id,
+        scope: target.scope,
+        world: target.worldFolder ?? null,
+        global_datapacks_enabled: target.globalEnabled ?? null,
+        folder: target.folderLabel,
+        source_path: safeSourcePath,
+        target_path: targetPath,
+        filename: safeFilename,
+        size_bytes: buf.length,
+        sha512,
+        pack_format: mcmeta.pack_format,
+        description: mcmeta.description,
+        existing_files: existingFiles,
+      };
+    }
+
+    fs.mkdirSync(target.targetDir, { recursive: true });
+    const tmpPath = this.assertWritePath(
+      path.join(target.targetDir, `.prism-mcp-local-${crypto.randomUUID()}.tmp`)
+    );
+    const trashedFiles: Array<{ original_path: string; trash_path?: string; trashed_metadata: string[] }> = [];
+    try {
+      fs.copyFileSync(safeSourcePath, tmpPath);
+      if (replace) {
+        for (const existing of existingFiles) {
+          const trashed = this.deleteMod(target.inst.summary.id, existing, {
+            folder: "datapacks",
+            world: target.worldFolder,
+            dryRun: false,
+            permanent: false,
+          });
+          trashedFiles.push({
+            original_path: trashed.original_path,
+            trash_path: trashed.trash_path,
+            trashed_metadata: trashed.deleted_metadata,
+          });
+        }
+      }
+      if (fs.existsSync(targetPath)) {
+        throw new PrismMcpError("FILE_EXISTS", `Target file '${targetPath}' appeared concurrently.`);
+      }
+      fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    return {
+      dry_run: false,
+      installed: true,
+      source_type: "local",
+      instance_id: target.inst.summary.id,
+      scope: target.scope,
+      world: target.worldFolder ?? null,
+      global_datapacks_enabled: target.globalEnabled ?? null,
+      folder: target.folderLabel,
+      source_path: safeSourcePath,
+      target_path: targetPath,
+      filename: safeFilename,
+      size_bytes: buf.length,
+      sha512,
+      pack_format: mcmeta.pack_format,
+      description: mcmeta.description,
+      existing_files: existingFiles,
+      trashed_files: trashedFiles,
     };
   }
 
@@ -1670,6 +2260,1399 @@ export class FileAdapter {
       trash_path: trashTarget,
       mod_count: detail.counts.mods,
       world_count: detail.counts.worlds,
+    };
+  }
+
+  listTrashedInstances(): TrashedInstanceEntry[] {
+    const trashRoot = path.join(this.config.dataDir, ".prism-mcp-trash");
+    this.assertReadPath(trashRoot);
+    if (!fs.existsSync(trashRoot)) return [];
+
+    const dirEntries = fs.readdirSync(trashRoot, { withFileTypes: true });
+    const dirNameSet = new Set(dirEntries.map((d) => d.name));
+    const results: Array<TrashedInstanceEntry & { sortIdx: number }> = [];
+
+    for (const entry of dirEntries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const trashPath = this.assertReadPath(assertWithinRoots(path.join(trashRoot, entry.name), [trashRoot]));
+      const parsed = this.readInstanceMetadataDir(trashPath);
+      if (!parsed) continue;
+
+      const stat = fs.statSync(trashPath);
+      let deletedMs = Math.floor(stat.mtimeMs);
+      let deletedAt = new Date(deletedMs).toISOString();
+      let originalId = parsed.configMap.name || entry.name;
+      let sortIdx = 0;
+
+      const match = entry.name.match(/^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z-(.+)$/);
+      if (match) {
+        const iso = `${match[1]}T${match[2]}:${match[3]}:${match[4]}.${match[5]}Z`;
+        const ms = Date.parse(iso);
+        if (Number.isFinite(ms)) {
+          deletedMs = ms;
+          deletedAt = iso;
+        }
+        let labelPart = match[6];
+        const tsPrefix = entry.name.slice(0, entry.name.length - labelPart.length);
+        const dupMatch = labelPart.match(/^(.*)-(\d+)$/);
+        if (dupMatch && dirNameSet.has(`${tsPrefix}${dupMatch[1]}`)) {
+          labelPart = dupMatch[1];
+          sortIdx = Number(dupMatch[2]) || 0;
+        }
+        originalId = labelPart || originalId;
+      }
+
+      results.push({
+        trash_id: entry.name,
+        trash_path: trashPath,
+        original_id: originalId,
+        name: parsed.configMap.name || originalId,
+        uuid: parsed.configMap.uuid || null,
+        mc_version: parsed.versions.mcVersion,
+        loader: parsed.versions.loader,
+        loader_version: parsed.versions.loaderVersion,
+        deleted_at: deletedAt,
+        deleted_ms: deletedMs,
+        sortIdx,
+      });
+    }
+
+    results.sort((a, b) => {
+      if (b.deleted_ms !== a.deleted_ms) return b.deleted_ms - a.deleted_ms;
+      if (b.sortIdx !== a.sortIdx) return b.sortIdx - a.sortIdx;
+      return b.trash_id.localeCompare(a.trash_id);
+    });
+
+    return results.map(({ sortIdx: _idx, ...rest }) => rest);
+  }
+
+  restoreInstance(options: {
+    trashId?: string;
+    newName?: string;
+    dryRun?: boolean;
+  } = {}): {
+    dry_run: boolean;
+    restored: boolean;
+    trash_id: string;
+    trash_path: string;
+    target_instance_id: string;
+    target_instance_root: string;
+    name: string;
+    mc_version: string | null;
+    loader: KnownModLoader;
+  } {
+    const entries = this.listTrashedInstances();
+    if (entries.length === 0) {
+      throw new PrismMcpError(
+        "TRASH_EMPTY",
+        "No trashed instances found in '.prism-mcp-trash/'.",
+        "Use delete_instance with permanent=false first, or verify PRISM_DATA_DIR."
+      );
+    }
+
+    let chosen: TrashedInstanceEntry;
+    if (options.trashId !== undefined && options.trashId.trim() !== "") {
+      const cleanTrashId = this.assertSafeSingleSegment(options.trashId.trim(), "trash_id");
+      const found = entries.find((e) => e.trash_id === cleanTrashId);
+      if (!found) {
+        throw new PrismMcpError(
+          "TRASH_ITEM_NOT_FOUND",
+          `Trashed instance '${cleanTrashId}' not found in '.prism-mcp-trash/'.`,
+          "Call list_trashed_instances to inspect available trash_id entries."
+        );
+      }
+      chosen = found;
+    } else {
+      chosen = entries[0];
+    }
+
+    const customName = options.newName?.replace(/[\r\n\0]+/g, " ").trim().slice(0, 128);
+    if (options.newName !== undefined && !customName) {
+      throw new PrismMcpError("INVALID_INSTANCE_NAME", "new_name must not be empty.");
+    }
+    const finalName = customName || chosen.name;
+    const targetId = customName
+      ? this.deriveSafeInstanceId(customName)
+      : this.deriveSafeInstanceId(chosen.original_id);
+    this.checkInstanceIdCollision(targetId);
+
+    const primaryDir = this.getPrimaryInstanceDir();
+    this.assertWritePath(primaryDir);
+    const destRoot = this.assertWritePath(path.join(primaryDir, targetId));
+    const dryRun = options.dryRun ?? true;
+
+    if (dryRun) {
+      return {
+        dry_run: true,
+        restored: false,
+        trash_id: chosen.trash_id,
+        trash_path: chosen.trash_path,
+        target_instance_id: targetId,
+        target_instance_root: destRoot,
+        name: finalName,
+        mc_version: chosen.mc_version,
+        loader: chosen.loader,
+      };
+    }
+
+    this.checkInstanceIdCollision(targetId);
+    this.movePathSafely(chosen.trash_path, destRoot, "restore");
+
+    if (customName) {
+      const cfgPath = this.assertWritePath(path.join(destRoot, "instance.cfg"));
+      if (fs.existsSync(cfgPath)) {
+        const doc = parseIni(fs.readFileSync(cfgPath, "utf8"));
+        setIniValue(doc, "name", finalName, "General");
+        this.writeFileAtomic(cfgPath, serializeIni(doc, true));
+      }
+    }
+
+    return {
+      dry_run: false,
+      restored: true,
+      trash_id: chosen.trash_id,
+      trash_path: chosen.trash_path,
+      target_instance_id: targetId,
+      target_instance_root: destRoot,
+      name: finalName,
+      mc_version: chosen.mc_version,
+      loader: chosen.loader,
+    };
+  }
+
+  private writeFileAtomic(filePath: string, content: string | Buffer): void {
+    this.assertWritePath(filePath);
+    const parent = path.dirname(filePath);
+    fs.mkdirSync(parent, { recursive: true });
+    const tmpPath = this.assertWritePath(path.join(parent, `.${path.basename(filePath)}.${crypto.randomUUID()}.tmp`));
+    try {
+      fs.writeFileSync(tmpPath, content);
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  private getInstgroupsPaths(): { readPath: string | null; writePath: string } {
+    const primaryDir = this.getPrimaryInstanceDir();
+    const mainGroups = path.join(this.config.dataDir, "instgroups.json");
+    const legacyGroups = path.join(primaryDir, "instgroups.json");
+    const readPath = fs.existsSync(mainGroups) ? mainGroups : fs.existsSync(legacyGroups) ? legacyGroups : null;
+    return { readPath, writePath: this.assertWritePath(mainGroups) };
+  }
+
+  private readInstgroupsDoc(): {
+    root: Record<string, unknown>;
+    groups: Record<string, { hidden: boolean; icon: string; instances: string[] }>;
+    writePath: string;
+  } {
+    const { readPath, writePath } = this.getInstgroupsPaths();
+    if (!readPath) {
+      return { root: { formatVersion: "1", groups: {} }, groups: {}, writePath };
+    }
+    this.assertReadPath(readPath);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(readPath, "utf8"));
+    } catch (err) {
+      throw new PrismMcpError(
+        "INVALID_INSTGROUPS",
+        `Failed to parse instgroups.json: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new PrismMcpError("INVALID_INSTGROUPS", "instgroups.json root must be a JSON object.");
+    }
+    const root = parsed as Record<string, unknown>;
+    if (root.formatVersion !== undefined && Number(root.formatVersion) !== 1) {
+      throw new PrismMcpError(
+        "INVALID_INSTGROUPS",
+        `Unsupported instgroups.json formatVersion: ${String(root.formatVersion)}`
+      );
+    }
+    const rawGroups = (root.groups && typeof root.groups === "object" && !Array.isArray(root.groups)
+      ? root.groups
+      : {}) as Record<string, unknown>;
+    const groups: Record<string, { hidden: boolean; icon: string; instances: string[] }> = {};
+    for (const [name, val] of Object.entries(rawGroups)) {
+      if (!name || !val || typeof val !== "object" || Array.isArray(val)) continue;
+      const gObj = val as Record<string, unknown>;
+      const instances = Array.isArray(gObj.instances)
+        ? Array.from(new Set(gObj.instances.filter((x): x is string => typeof x === "string" && x.length > 0)))
+        : [];
+      groups[name] = {
+        hidden: gObj.hidden === true,
+        icon: typeof gObj.icon === "string" ? gObj.icon : "",
+        instances,
+      };
+    }
+    return { root, groups, writePath };
+  }
+
+  listInstanceGroups(): {
+    groups_file: string;
+    total_groups: number;
+    groups: InstanceGroupEntry[];
+    ungrouped_instances: string[];
+  } {
+    const { groups, writePath } = this.readInstgroupsDoc();
+    const assigned = new Set<string>();
+    const groupEntries: InstanceGroupEntry[] = Object.entries(groups)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, g]) => {
+        for (const id of g.instances) assigned.add(id);
+        return {
+          name,
+          hidden: g.hidden,
+          icon: g.icon,
+          instances: [...g.instances],
+          instance_count: g.instances.length,
+        };
+      });
+
+    const ungrouped = this.discoverInstances()
+      .map((d) => d.summary.id)
+      .filter((id) => !assigned.has(id));
+
+    return {
+      groups_file: writePath,
+      total_groups: groupEntries.length,
+      groups: groupEntries,
+      ungrouped_instances: ungrouped,
+    };
+  }
+
+  manageInstanceGroups(options: {
+    action: "create_group" | "rename_group" | "delete_group" | "assign_instance" | "unassign_instance";
+    group?: string;
+    newGroup?: string;
+    instanceId?: string;
+    hidden?: boolean;
+    icon?: string;
+    dryRun?: boolean;
+  }): {
+    dry_run: boolean;
+    changed: boolean;
+    action: string;
+    groups_file: string;
+    group?: string;
+    new_group?: string;
+    instance_id?: string;
+    previous_group?: string | null;
+    groups: InstanceGroupEntry[];
+  } {
+    const dryRun = options.dryRun ?? true;
+    const { root, groups, writePath } = this.readInstgroupsDoc();
+
+    const cleanGroup = options.group?.trim();
+    const cleanNewGroup = options.newGroup?.trim();
+    let changed = false;
+    let resolvedInstId: string | undefined;
+    let previousGroup: string | null | undefined;
+
+    if (options.action === "create_group") {
+      if (!cleanGroup) throw new PrismMcpError("INVALID_ARGS", "group name must not be empty for create_group.");
+      if (Object.prototype.hasOwnProperty.call(groups, cleanGroup)) {
+        throw new PrismMcpError("GROUP_EXISTS", `Instance group '${cleanGroup}' already exists.`);
+      }
+      groups[cleanGroup] = {
+        hidden: options.hidden ?? false,
+        icon: options.icon ?? "",
+        instances: [],
+      };
+      changed = true;
+    } else if (options.action === "rename_group") {
+      if (!cleanGroup || !cleanNewGroup) {
+        throw new PrismMcpError("INVALID_ARGS", "Both group and new_group are required for rename_group.");
+      }
+      if (!Object.prototype.hasOwnProperty.call(groups, cleanGroup)) {
+        throw new PrismMcpError("GROUP_NOT_FOUND", `Instance group '${cleanGroup}' not found.`);
+      }
+      if (cleanGroup !== cleanNewGroup) {
+        if (Object.prototype.hasOwnProperty.call(groups, cleanNewGroup)) {
+          throw new PrismMcpError("GROUP_EXISTS", `Target instance group '${cleanNewGroup}' already exists.`);
+        }
+        groups[cleanNewGroup] = groups[cleanGroup];
+        delete groups[cleanGroup];
+        changed = true;
+      }
+    } else if (options.action === "delete_group") {
+      if (!cleanGroup) throw new PrismMcpError("INVALID_ARGS", "group name is required for delete_group.");
+      if (!Object.prototype.hasOwnProperty.call(groups, cleanGroup)) {
+        throw new PrismMcpError("GROUP_NOT_FOUND", `Instance group '${cleanGroup}' not found.`);
+      }
+      delete groups[cleanGroup];
+      changed = true;
+    } else if (options.action === "assign_instance") {
+      if (!cleanGroup || !options.instanceId) {
+        throw new PrismMcpError("INVALID_ARGS", "Both instance_id and group are required for assign_instance.");
+      }
+      const inst = this.resolveInstance(options.instanceId);
+      resolvedInstId = inst.summary.id;
+      previousGroup = null;
+      for (const [gName, gData] of Object.entries(groups)) {
+        if (gData.instances.includes(resolvedInstId)) {
+          previousGroup = gName;
+          if (gName !== cleanGroup) {
+            gData.instances = gData.instances.filter((id) => id !== resolvedInstId);
+            changed = true;
+          }
+        }
+      }
+      if (!Object.prototype.hasOwnProperty.call(groups, cleanGroup)) {
+        groups[cleanGroup] = {
+          hidden: options.hidden ?? false,
+          icon: options.icon ?? "",
+          instances: [],
+        };
+        changed = true;
+      }
+      if (!groups[cleanGroup].instances.includes(resolvedInstId)) {
+        groups[cleanGroup].instances.push(resolvedInstId);
+        changed = true;
+      }
+    } else if (options.action === "unassign_instance") {
+      if (!options.instanceId) {
+        throw new PrismMcpError("INVALID_ARGS", "instance_id is required for unassign_instance.");
+      }
+      const inst = this.resolveInstance(options.instanceId);
+      resolvedInstId = inst.summary.id;
+      previousGroup = null;
+      for (const [gName, gData] of Object.entries(groups)) {
+        if (cleanGroup && gName !== cleanGroup) continue;
+        if (gData.instances.includes(resolvedInstId)) {
+          previousGroup = gName;
+          gData.instances = gData.instances.filter((id) => id !== resolvedInstId);
+          changed = true;
+        }
+      }
+    }
+
+    if (!dryRun && changed) {
+      const nextDoc: Record<string, unknown> = {
+        ...root,
+        formatVersion: "1",
+        groups,
+      };
+      this.writeFileAtomic(writePath, JSON.stringify(nextDoc, null, 4) + "\n");
+    }
+
+    const summaryGroups: InstanceGroupEntry[] = Object.entries(groups)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, g]) => ({
+        name,
+        hidden: g.hidden,
+        icon: g.icon,
+        instances: [...g.instances],
+        instance_count: g.instances.length,
+      }));
+
+    return {
+      dry_run: dryRun,
+      changed,
+      action: options.action,
+      groups_file: writePath,
+      ...(cleanGroup !== undefined ? { group: cleanGroup } : {}),
+      ...(cleanNewGroup !== undefined ? { new_group: cleanNewGroup } : {}),
+      ...(resolvedInstId !== undefined ? { instance_id: resolvedInstId } : {}),
+      ...(previousGroup !== undefined ? { previous_group: previousGroup } : {}),
+      groups: summaryGroups,
+    };
+  }
+
+  private replaceInstanceIdInGroups(oldId: string, newId: string): boolean {
+    if (oldId === newId) return false;
+    const primaryDir = this.getPrimaryInstanceDir();
+    const mainGroups = path.join(this.config.dataDir, "instgroups.json");
+    const legacyGroups = path.join(primaryDir, "instgroups.json");
+    const filePath = fs.existsSync(mainGroups) ? mainGroups : fs.existsSync(legacyGroups) ? legacyGroups : null;
+    if (!filePath) return false;
+
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    if (Number(raw.formatVersion) !== 1 || !raw.groups || typeof raw.groups !== "object") return false;
+    const groups = raw.groups as Record<string, Record<string, unknown>>;
+    let changed = false;
+    for (const g of Object.values(groups)) {
+      if (!g || !Array.isArray(g.instances)) continue;
+      const updated = (g.instances as unknown[]).map((x) => {
+        if (x === oldId) {
+          changed = true;
+          return newId;
+        }
+        return x;
+      });
+      g.instances = Array.from(new Set(updated));
+    }
+    if (changed) {
+      this.writeFileAtomic(filePath, JSON.stringify(raw, null, 4) + "\n");
+    }
+    return changed;
+  }
+
+  private copyDirFiltered(
+    srcDir: string,
+    destDir: string,
+    excludedRelPrefixes: ReadonlySet<string>,
+    relPrefix = ""
+  ): { filesCopied: number; skippedSymlinks: number } {
+    fs.mkdirSync(destDir, { recursive: true });
+    let filesCopied = 0;
+    let skippedSymlinks = 0;
+
+    for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const relLower = rel.toLowerCase();
+      if (excludedRelPrefixes.has(relLower)) continue;
+
+      if (entry.isSymbolicLink()) {
+        skippedSymlinks++;
+        continue;
+      }
+
+      const srcChild = path.join(srcDir, entry.name);
+      const destChild = this.assertWritePath(path.join(destDir, entry.name));
+
+      if (entry.isDirectory()) {
+        const sub = this.copyDirFiltered(srcChild, destChild, excludedRelPrefixes, rel);
+        filesCopied += sub.filesCopied;
+        skippedSymlinks += sub.skippedSymlinks;
+      } else if (entry.isFile()) {
+        fs.copyFileSync(srcChild, destChild);
+        filesCopied++;
+      }
+    }
+
+    return { filesCopied, skippedSymlinks };
+  }
+
+  copyInstance(
+    sourceInstanceId: string,
+    options: {
+      newName: string;
+      includeSaves?: boolean;
+      includeScreenshots?: boolean;
+      includeLogs?: boolean;
+      keepPlaytime?: boolean;
+      dryRun?: boolean;
+    }
+  ): {
+    dry_run: boolean;
+    copied: boolean;
+    source_instance_id: string;
+    target_instance_id: string;
+    target_name: string;
+    target_instance_root: string;
+    uuid?: string;
+    options: {
+      include_saves: boolean;
+      include_screenshots: boolean;
+      include_logs: boolean;
+      keep_playtime: boolean;
+    };
+    excluded_paths: string[];
+    files_copied?: number;
+    skipped_symlinks?: number;
+  } {
+    const inst = this.resolveInstance(sourceInstanceId);
+    this.assertReadPath(inst.instanceRoot);
+
+    const displayName = options.newName.replace(/[\r\n\0]+/g, " ").trim().slice(0, 128);
+    if (!displayName) {
+      throw new PrismMcpError("INVALID_INSTANCE_NAME", "new_name must not be empty.");
+    }
+
+    const targetId = this.deriveSafeInstanceId(displayName);
+    this.checkInstanceIdCollision(targetId);
+
+    const primaryDir = this.getPrimaryInstanceDir();
+    this.assertWritePath(primaryDir);
+    const targetRoot = this.assertWritePath(path.join(primaryDir, targetId));
+
+    const includeSaves = options.includeSaves ?? true;
+    const includeScreenshots = options.includeScreenshots ?? true;
+    const includeLogs = options.includeLogs ?? true;
+    const keepPlaytime = options.keepPlaytime ?? true;
+    const dryRun = options.dryRun ?? true;
+
+    const gameFolderName = path.basename(inst.gameRoot);
+    const excluded = new Set<string>([".tmp"]);
+    const excludedDisplay: string[] = [];
+    if (!includeSaves) {
+      excluded.add(`${gameFolderName}/saves`.toLowerCase());
+      excludedDisplay.push(`${gameFolderName}/saves`);
+    }
+    if (!includeScreenshots) {
+      excluded.add(`${gameFolderName}/screenshots`.toLowerCase());
+      excludedDisplay.push(`${gameFolderName}/screenshots`);
+    }
+    if (!includeLogs) {
+      excluded.add(`${gameFolderName}/logs`.toLowerCase());
+      excluded.add(`${gameFolderName}/crash-reports`.toLowerCase());
+      excludedDisplay.push(`${gameFolderName}/logs`, `${gameFolderName}/crash-reports`);
+    }
+
+    if (dryRun) {
+      return {
+        dry_run: true,
+        copied: false,
+        source_instance_id: inst.summary.id,
+        target_instance_id: targetId,
+        target_name: displayName,
+        target_instance_root: targetRoot,
+        options: {
+          include_saves: includeSaves,
+          include_screenshots: includeScreenshots,
+          include_logs: includeLogs,
+          keep_playtime: keepPlaytime,
+        },
+        excluded_paths: excludedDisplay,
+      };
+    }
+
+    const tmpBase = this.assertWritePath(path.join(primaryDir, ".tmp"));
+    const stagingDir = this.assertWritePath(path.join(tmpBase, `prism-mcp-copy-${crypto.randomUUID()}`));
+    const newUuid = crypto.randomUUID().replace(/-/g, "");
+
+    try {
+      const { filesCopied, skippedSymlinks } = this.copyDirFiltered(inst.instanceRoot, stagingDir, excluded);
+      const stagedCfgPath = path.join(stagingDir, "instance.cfg");
+      const doc = fs.existsSync(stagedCfgPath)
+        ? parseIni(fs.readFileSync(stagedCfgPath, "utf8"))
+        : parseIni("[General]\n");
+      setIniValue(doc, "name", displayName, "General");
+      setIniValue(doc, "uuid", newUuid, "General");
+      removeIniKeys(doc, new Set(["shortcuts"]));
+      if (!keepPlaytime) {
+        setIniValue(doc, "lastLaunchTime", "0", "General");
+        setIniValue(doc, "totalTimePlayed", "0", "General");
+        setIniValue(doc, "lastTimePlayed", "0", "General");
+      }
+      fs.writeFileSync(stagedCfgPath, serializeIni(doc, true), "utf8");
+
+      this.checkInstanceIdCollision(targetId);
+      fs.renameSync(stagingDir, targetRoot);
+
+      return {
+        dry_run: false,
+        copied: true,
+        source_instance_id: inst.summary.id,
+        target_instance_id: targetId,
+        target_name: displayName,
+        target_instance_root: targetRoot,
+        uuid: newUuid,
+        options: {
+          include_saves: includeSaves,
+          include_screenshots: includeScreenshots,
+          include_logs: includeLogs,
+          keep_playtime: keepPlaytime,
+        },
+        excluded_paths: excludedDisplay,
+        files_copied: filesCopied,
+        skipped_symlinks: skippedSymlinks,
+      };
+    } catch (err) {
+      try {
+        if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+  }
+
+  renameInstance(
+    instanceId: string,
+    options: {
+      newName: string;
+      renameFolder?: boolean;
+      dryRun?: boolean;
+    }
+  ): {
+    dry_run: boolean;
+    renamed: boolean;
+    changed: boolean;
+    old_instance_id: string;
+    new_instance_id: string;
+    old_name: string;
+    new_name: string;
+    old_instance_root: string;
+    new_instance_root: string;
+    folder_renamed: boolean;
+    groups_updated: boolean;
+  } {
+    const inst = this.resolveInstance(instanceId);
+    this.assertInstanceWritable(inst);
+
+    const displayName = options.newName.replace(/[\r\n\0]+/g, " ").trim().slice(0, 128);
+    if (!displayName) {
+      throw new PrismMcpError("INVALID_INSTANCE_NAME", "new_name must not be empty.");
+    }
+
+    const renameFolder = options.renameFolder ?? true;
+    const dryRun = options.dryRun ?? true;
+    const oldId = inst.summary.id;
+    const oldRoot = inst.instanceRoot;
+    const parentDir = path.dirname(oldRoot);
+
+    let newId = oldId;
+    let newRoot = oldRoot;
+    if (renameFolder) {
+      newId = this.deriveSafeInstanceId(displayName);
+      newRoot = this.assertWritePath(path.join(parentDir, newId));
+      if (newId !== oldId) {
+        const isCaseOnlyRename =
+          newId.toLowerCase() === oldId.toLowerCase() &&
+          path.dirname(newRoot) === parentDir;
+        if (!isCaseOnlyRename) {
+          this.checkInstanceIdCollision(newId);
+        } else {
+          // Check collision in other instance dirs (excluding this instance's own directory)
+          for (const d of this.getInstanceDirs()) {
+            const candidate = path.join(d.dir, newId);
+            if (path.normalize(d.dir) !== path.normalize(parentDir) && fs.existsSync(candidate)) {
+              throw new PrismMcpError(
+                "INSTANCE_EXISTS",
+                `Instance folder '${newId}' already exists at '${candidate}'.`
+              );
+            }
+          }
+        }
+      }
+    }
+
+    const nameChanged = inst.summary.name !== displayName;
+    const folderChanged = oldRoot !== newRoot;
+    const changed = nameChanged || folderChanged;
+
+    if (dryRun || !changed) {
+      return {
+        dry_run: dryRun,
+        renamed: !dryRun && changed,
+        changed,
+        old_instance_id: oldId,
+        new_instance_id: newId,
+        old_name: inst.summary.name,
+        new_name: displayName,
+        old_instance_root: oldRoot,
+        new_instance_root: newRoot,
+        folder_renamed: folderChanged,
+        groups_updated: false,
+      };
+    }
+
+    if (nameChanged) {
+      const cfgPath = this.assertWritePath(path.join(oldRoot, "instance.cfg"));
+      const doc = fs.existsSync(cfgPath) ? parseIni(fs.readFileSync(cfgPath, "utf8")) : parseIni("[General]\n");
+      setIniValue(doc, "name", displayName, "General");
+      this.writeFileAtomic(cfgPath, serializeIni(doc, true));
+    }
+
+    if (folderChanged) {
+      if (newId.toLowerCase() === oldId.toLowerCase()) {
+        const hopRoot = this.assertWritePath(path.join(parentDir, `.rename-hop-${crypto.randomUUID()}`));
+        fs.renameSync(oldRoot, hopRoot);
+        try {
+          fs.renameSync(hopRoot, newRoot);
+        } catch (err) {
+          fs.renameSync(hopRoot, oldRoot);
+          throw err;
+        }
+      } else {
+        fs.renameSync(oldRoot, newRoot);
+      }
+    }
+
+    const groupsUpdated = folderChanged ? this.replaceInstanceIdInGroups(oldId, newId) : false;
+
+    return {
+      dry_run: false,
+      renamed: true,
+      changed: true,
+      old_instance_id: oldId,
+      new_instance_id: newId,
+      old_name: inst.summary.name,
+      new_name: displayName,
+      old_instance_root: oldRoot,
+      new_instance_root: newRoot,
+      folder_renamed: folderChanged,
+      groups_updated: groupsUpdated,
+    };
+  }
+
+  getInstanceNotes(instanceId: string): {
+    instance_id: string;
+    notes: string;
+    instance_cfg_notes: string;
+    notes_txt_exists: boolean;
+    notes_txt: string | null;
+  } {
+    const inst = this.resolveInstance(instanceId);
+    const cfgNotes = inst.configMap.notes ?? "";
+    const notesTxtPath = this.assertReadPath(path.join(inst.instanceRoot, "notes.txt"));
+    let notesTxt: string | null = null;
+    let notesTxtExists = false;
+    if (fs.existsSync(notesTxtPath) && fs.statSync(notesTxtPath).isFile()) {
+      notesTxtExists = true;
+      notesTxt = fs.readFileSync(notesTxtPath, "utf8");
+    }
+    return {
+      instance_id: inst.summary.id,
+      notes: cfgNotes || notesTxt || "",
+      instance_cfg_notes: cfgNotes,
+      notes_txt_exists: notesTxtExists,
+      notes_txt: notesTxt,
+    };
+  }
+
+  updateInstanceNotes(
+    instanceId: string,
+    options: {
+      notes: string;
+      storage?: "both" | "instance_cfg" | "notes_txt";
+      dryRun?: boolean;
+    }
+  ): {
+    dry_run: boolean;
+    updated: boolean;
+    instance_id: string;
+    storage: "both" | "instance_cfg" | "notes_txt";
+    notes_length: number;
+    updated_files: string[];
+  } {
+    const inst = this.resolveInstance(instanceId);
+    this.assertInstanceWritable(inst);
+    const storage = options.storage ?? "both";
+    const dryRun = options.dryRun ?? true;
+
+    const cfgPath = this.assertWritePath(path.join(inst.instanceRoot, "instance.cfg"));
+    const notesTxtPath = this.assertWritePath(path.join(inst.instanceRoot, "notes.txt"));
+    const targets: string[] = [];
+    if (storage === "both" || storage === "instance_cfg") targets.push(cfgPath);
+    if (storage === "both" || storage === "notes_txt") targets.push(notesTxtPath);
+
+    if (!dryRun) {
+      if (storage === "both" || storage === "instance_cfg") {
+        const doc = fs.existsSync(cfgPath) ? parseIni(fs.readFileSync(cfgPath, "utf8")) : parseIni("[General]\n");
+        setIniValue(doc, "notes", options.notes, "General");
+        this.writeFileAtomic(cfgPath, serializeIni(doc, true));
+      }
+      if (storage === "both" || storage === "notes_txt") {
+        this.writeFileAtomic(notesTxtPath, options.notes);
+      }
+    }
+
+    return {
+      dry_run: dryRun,
+      updated: !dryRun,
+      instance_id: inst.summary.id,
+      storage,
+      notes_length: options.notes.length,
+      updated_files: targets,
+    };
+  }
+
+  private assertNoSymlinkInside(rootDir: string, targetPath: string): void {
+    const rel = path.relative(rootDir, targetPath);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return;
+    let cur = rootDir;
+    for (const seg of rel.split(path.sep)) {
+      if (!seg || seg === ".") continue;
+      cur = path.join(cur, seg);
+      if (!fs.existsSync(cur)) break;
+      if (fs.lstatSync(cur).isSymbolicLink()) {
+        throw new PrismMcpError("PATH_TRAVERSAL", `Symbolic link encountered inside config directory at '${cur}'.`);
+      }
+    }
+  }
+
+  private resolveModConfigPath(
+    inst: DiscoveredInstance,
+    relativePath: string,
+    forWrite: boolean
+  ): { configDir: string; fullPath: string; normalizedRel: string; ext: string } {
+    const clean = relativePath.trim();
+    if (!clean || clean.includes("\0") || path.isAbsolute(clean) || /^[a-zA-Z]:/.test(clean)) {
+      throw new PrismMcpError("PATH_TRAVERSAL", `Config file path '${relativePath}' must be relative to minecraft/config/.`);
+    }
+    const segments = clean.split(/[\\/]+/);
+    if (segments.some((s) => s === "" || s === "." || s === "..")) {
+      throw new PrismMcpError("PATH_TRAVERSAL", `Invalid relative config path '${relativePath}'.`);
+    }
+    const normalizedRel = segments.join("/");
+    const ext = path.extname(normalizedRel).toLowerCase();
+    if (!ALLOWED_MOD_CONFIG_EXTENSIONS.has(ext)) {
+      throw new PrismMcpError(
+        "UNSUPPORTED_CONFIG_TYPE",
+        `Unsupported config file extension '${ext || "(none)"}'. Allowed: ${Array.from(ALLOWED_MOD_CONFIG_EXTENSIONS).join(", ")}.`
+      );
+    }
+
+    const configDir = path.join(inst.gameRoot, "config");
+    const candidate = path.resolve(configDir, ...segments);
+    const guarded = forWrite
+      ? this.assertWritePath(assertWithinRoots(candidate, [configDir]))
+      : this.assertReadPath(assertWithinRoots(candidate, [configDir]));
+    this.assertNoSymlinkInside(configDir, guarded);
+    return { configDir, fullPath: guarded, normalizedRel, ext };
+  }
+
+  listModConfigs(
+    instanceId: string,
+    options: { search?: string } = {}
+  ): ModConfigFileEntry[] {
+    const inst = this.resolveInstance(instanceId);
+    const configDir = path.join(inst.gameRoot, "config");
+    this.assertReadPath(configDir);
+    if (!fs.existsSync(configDir)) return [];
+
+    const searchLower = options.search?.trim().toLowerCase();
+    const out: ModConfigFileEntry[] = [];
+
+    const walk = (dir: string, relPrefix: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        if (e.isSymbolicLink()) continue;
+        const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          walk(full, rel);
+          continue;
+        }
+        if (!e.isFile()) continue;
+        const ext = path.extname(e.name).toLowerCase();
+        if (!ALLOWED_MOD_CONFIG_EXTENSIONS.has(ext)) continue;
+        if (searchLower && !rel.toLowerCase().includes(searchLower)) continue;
+        const st = fs.statSync(full);
+        out.push({
+          relative_path: rel,
+          extension: ext,
+          size_bytes: st.size,
+          modified_ms: Math.floor(st.mtimeMs),
+        });
+      }
+    };
+
+    walk(configDir, "");
+    out.sort((a, b) => a.relative_path.localeCompare(b.relative_path));
+    return out;
+  }
+
+  readModConfig(
+    instanceId: string,
+    relativePath: string,
+    maxBytes = 262144
+  ): {
+    instance_id: string;
+    file: string;
+    extension: string;
+    size_bytes: number;
+    truncated: boolean;
+    redactions_applied: number;
+    content: string;
+  } {
+    const inst = this.resolveInstance(instanceId);
+    const { fullPath, normalizedRel, ext } = this.resolveModConfigPath(inst, relativePath, false);
+    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+      throw new PrismMcpError(
+        "FILE_NOT_FOUND",
+        `Config file '${normalizedRel}' not found in '${inst.summary.id}'.`,
+        "Call list_mod_configs to see available config files."
+      );
+    }
+    const stat = fs.statSync(fullPath);
+    const cap = Math.min(Math.max(maxBytes, 256), MAX_CONFIG_READ_BYTES);
+    let rawText: string;
+    let truncated = false;
+    if (stat.size > cap) {
+      const buf = Buffer.allocUnsafe(cap);
+      const fd = fs.openSync(fullPath, "r");
+      try {
+        fs.readSync(fd, buf, 0, cap, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      rawText = buf.toString("utf8");
+      truncated = true;
+    } else {
+      rawText = fs.readFileSync(fullPath, "utf8");
+    }
+    const redacted = redactLogText(rawText);
+    return {
+      instance_id: inst.summary.id,
+      file: normalizedRel,
+      extension: ext,
+      size_bytes: stat.size,
+      truncated,
+      redactions_applied: redacted.redactionsApplied,
+      content: redacted.text,
+    };
+  }
+
+  writeModConfig(
+    instanceId: string,
+    relativePath: string,
+    options: {
+      content: string;
+      createIfMissing?: boolean;
+      validateSyntax?: boolean;
+      dryRun?: boolean;
+    }
+  ): {
+    dry_run: boolean;
+    written: boolean;
+    created: boolean;
+    instance_id: string;
+    file: string;
+    path: string;
+    bytes: number;
+    backup_trash_path?: string;
+  } {
+    const inst = this.resolveInstance(instanceId);
+    this.assertInstanceWritable(inst);
+    const { fullPath, normalizedRel, ext } = this.resolveModConfigPath(inst, relativePath, true);
+    const exists = fs.existsSync(fullPath);
+    if (exists && !fs.statSync(fullPath).isFile()) {
+      throw new PrismMcpError("INVALID_TARGET", `'${fullPath}' exists and is not a regular file.`);
+    }
+    if (!exists && options.createIfMissing === false) {
+      throw new PrismMcpError("FILE_NOT_FOUND", `Config file '${normalizedRel}' does not exist and create_if_missing=false.`);
+    }
+    const byteLen = Buffer.byteLength(options.content, "utf8");
+    if (byteLen > MAX_CONFIG_READ_BYTES) {
+      throw new PrismMcpError("CONFIG_TOO_LARGE", `Config content (${byteLen} bytes) exceeds 1 MiB safety limit.`);
+    }
+
+    if (options.validateSyntax ?? true) {
+      if (ext === ".json") {
+        try {
+          JSON.parse(options.content);
+        } catch (err) {
+          throw new PrismMcpError(
+            "INVALID_CONFIG_SYNTAX",
+            `Invalid JSON in '${normalizedRel}': ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      } else if (ext === ".toml") {
+        try {
+          parseToml(options.content);
+        } catch (err) {
+          throw new PrismMcpError(
+            "INVALID_CONFIG_SYNTAX",
+            `Invalid TOML in '${normalizedRel}': ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+
+    const dryRun = options.dryRun ?? true;
+    if (dryRun) {
+      return {
+        dry_run: true,
+        written: false,
+        created: !exists,
+        instance_id: inst.summary.id,
+        file: normalizedRel,
+        path: fullPath,
+        bytes: byteLen,
+      };
+    }
+
+    let backupTrashPath: string | undefined;
+    if (exists) {
+      const trashDir = this.allocateTrashDir(`cfg-${path.basename(fullPath)}`);
+      backupTrashPath = this.assertWritePath(path.join(trashDir, path.basename(fullPath)));
+      fs.mkdirSync(trashDir, { recursive: true });
+      fs.copyFileSync(fullPath, backupTrashPath);
+    }
+
+    this.writeFileAtomic(fullPath, options.content);
+    return {
+      dry_run: false,
+      written: true,
+      created: !exists,
+      instance_id: inst.summary.id,
+      file: normalizedRel,
+      path: fullPath,
+      bytes: byteLen,
+      ...(backupTrashPath ? { backup_trash_path: backupTrashPath } : {}),
+    };
+  }
+
+  async exportModList(
+    instanceId: string,
+    options: {
+      format?: "markdown" | "json" | "csv" | "plaintext";
+      folder?: "mods" | "coremods" | "nilmods";
+      enabledOnly?: boolean;
+      includeUrl?: boolean;
+      includeVersion?: boolean;
+      includeFilename?: boolean;
+    } = {}
+  ): Promise<{
+    instance_id: string;
+    instance_name: string;
+    folder: string;
+    format: "markdown" | "json" | "csv" | "plaintext";
+    enabled_only: boolean;
+    mod_count: number;
+    content: string;
+  }> {
+    const inst = this.resolveInstance(instanceId);
+    const folder = options.folder ?? "mods";
+    const format = options.format ?? "markdown";
+    const enabledOnly = options.enabledOnly ?? false;
+    const includeUrl = options.includeUrl ?? true;
+    const includeVersion = options.includeVersion ?? true;
+    const includeFilename = options.includeFilename ?? true;
+
+    const mods = await this.listMods(inst.summary.id, folder, { enabledOnly });
+    const pwEntries = this.listPackwizEntries(path.join(inst.gameRoot, folder), folder);
+    const slugByFile = new Map<string, string>();
+    for (const pw of pwEntries) {
+      if (pw.meta.provider === "modrinth") {
+        if (pw.installedFilename) slugByFile.set(pw.installedFilename, pw.slug);
+        if (pw.meta.filename) slugByFile.set(pw.meta.filename, pw.slug);
+      }
+    }
+
+    const rows = mods.map((m) => {
+      const displayName = m.name ?? m.base_name;
+      const slug = slugByFile.get(m.filename) ?? (m.project_id && m.platform === "modrinth" ? m.project_id : undefined);
+      const url = slug && m.platform === "modrinth" ? `https://modrinth.com/mod/${slug}` : "";
+      const version = m.version ?? "";
+      return {
+        name: displayName,
+        url,
+        version,
+        filename: m.filename,
+        mod_id: m.mod_id,
+        enabled: m.enabled,
+        platform: m.platform,
+        project_id: m.project_id,
+      };
+    });
+
+    let content = "";
+    if (format === "markdown") {
+      const escMd = (s: string) => s.replace(/([\\`*_{}[\]()#+!|.-])/g, "\\$1");
+      content = rows
+        .map((r) => {
+          let namePart = escMd(r.name);
+          if (includeUrl && r.url) namePart = `[${namePart}](${r.url})`;
+          let line = `- ${namePart}`;
+          if (includeVersion && r.version) line += ` [${escMd(r.version)}]`;
+          if (includeFilename) line += ` (${escMd(r.filename)})`;
+          return line;
+        })
+        .join("\n");
+    } else if (format === "plaintext") {
+      content = rows
+        .map((r) => {
+          let line = r.name;
+          if (includeUrl && r.url) line += ` (${r.url})`;
+          if (includeVersion && r.version) line += ` [${r.version}]`;
+          if (includeFilename) line += ` (${r.filename})`;
+          return line;
+        })
+        .join("\n");
+    } else if (format === "json") {
+      const jsonItems = rows.map((r) => {
+        const obj: Record<string, unknown> = { name: r.name, enabled: r.enabled };
+        if (includeUrl && r.url) obj.url = r.url;
+        if (includeVersion && r.version) obj.version = r.version;
+        if (includeFilename) obj.filename = r.filename;
+        if (r.mod_id) obj.mod_id = r.mod_id;
+        if (r.platform) obj.platform = r.platform;
+        if (r.project_id) obj.project_id = r.project_id;
+        return obj;
+      });
+      content = JSON.stringify(jsonItems, null, 2);
+    } else {
+      const csvCell = (val: string) => (/[",\r\n]/.test(val) ? `"${val.replace(/"/g, '""')}"` : val);
+      const headers = ["Name"];
+      if (includeVersion) headers.push("Version");
+      if (includeUrl) headers.push("URL");
+      if (includeFilename) headers.push("Filename");
+      const lines = [headers.join(",")];
+      for (const r of rows) {
+        const cols = [csvCell(r.name)];
+        if (includeVersion) cols.push(csvCell(r.version));
+        if (includeUrl) cols.push(csvCell(r.url));
+        if (includeFilename) cols.push(csvCell(r.filename));
+        lines.push(cols.join(","));
+      }
+      content = lines.join("\n");
+    }
+
+    return {
+      instance_id: inst.summary.id,
+      instance_name: inst.summary.name,
+      folder,
+      format,
+      enabled_only: enabledOnly,
+      mod_count: rows.length,
+      content,
+    };
+  }
+
+  exportModpack(options: {
+    instanceId: string;
+    outputPath?: string;
+    name?: string;
+    version?: string;
+    summary?: string;
+    optionalFiles?: boolean;
+    includeSaves?: boolean;
+    overwrite?: boolean;
+    allowedDownloadHosts: ReadonlySet<string>;
+    maxArchiveBytes?: number;
+    dryRun?: boolean;
+  }): {
+    dry_run: boolean;
+    exported: boolean;
+    instance_id: string;
+    output_path: string;
+    existing_output_exists: boolean;
+    pack_name: string;
+    version_id: string;
+    summary: string;
+    dependencies: Record<string, string>;
+    indexed_file_count: number;
+    override_file_count: number;
+    total_override_bytes: number;
+    size_bytes?: number;
+    sha512?: string;
+    replaced_trash_path?: string;
+    indexed_files: Array<{ path: string; size_bytes: number; env: { client: string; server: string } }>;
+  } {
+    const inst = this.resolveInstance(options.instanceId);
+    this.assertReadPath(inst.gameRoot);
+
+    const packName = options.name?.trim() || inst.summary.name;
+    const versionId = options.version?.trim() || "1.0.0";
+    const summary = options.summary?.trim() || "";
+    const optionalFiles = options.optionalFiles ?? true;
+    const includeSaves = options.includeSaves ?? false;
+    const overwrite = options.overwrite ?? false;
+    const maxArchiveBytes = options.maxArchiveBytes ?? 256 * 1024 * 1024;
+    const dryRun = options.dryRun ?? true;
+
+    let destPath: string;
+    if (options.outputPath?.trim()) {
+      const rawOut = options.outputPath.trim();
+      const resolvedOut = path.isAbsolute(rawOut)
+        ? path.resolve(rawOut)
+        : path.resolve(this.config.dataDir, rawOut);
+      destPath = this.assertWritePath(resolvedOut);
+    } else {
+      const defaultName = `${derivePackwizSlug(inst.summary.id)}-${derivePackwizSlug(versionId)}.mrpack`;
+      destPath = this.assertWritePath(path.join(this.config.dataDir, "exports", defaultName));
+    }
+
+    if (!destPath.toLowerCase().endsWith(".mrpack")) {
+      throw new PrismMcpError("INVALID_ARGS", `Modpack export output_path must end with '.mrpack' (got '${destPath}').`);
+    }
+    const existingOutput = fs.existsSync(destPath);
+    if (existingOutput && !fs.statSync(destPath).isFile()) {
+      throw new PrismMcpError("INVALID_TARGET", `Export path '${destPath}' exists and is not a regular file.`);
+    }
+    if (!dryRun && existingOutput && !overwrite) {
+      throw new PrismMcpError(
+        "FILE_EXISTS",
+        `Export archive '${destPath}' already exists.`,
+        "Pass overwrite=true to trash the existing archive and write the replacement."
+      );
+    }
+
+    const dependencies: Record<string, string> = {};
+    if (inst.summary.mc_version) dependencies.minecraft = inst.summary.mc_version;
+    const loaderIdMap: Record<string, string> = {
+      fabric: "fabric-loader",
+      quilt: "quilt-loader",
+      forge: "forge",
+      neoforge: "neoforge",
+    };
+    const depLoaderKey = loaderIdMap[inst.summary.loader];
+    if (depLoaderKey && inst.summary.loader_version) {
+      dependencies[depLoaderKey] = inst.summary.loader_version;
+    }
+
+    const indexedFolders: ModFolderKind[] = ["mods", "coremods", "resourcepacks", "shaderpacks", "datapacks"];
+    const indexedRelSet = new Set<string>();
+    const mrpackFiles: Array<{
+      path: string;
+      hashes: { sha1: string; sha512: string };
+      env: { client: string; server: string };
+      downloads: string[];
+      fileSize: number;
+    }> = [];
+
+    for (const folder of indexedFolders) {
+      const folderDir = path.join(inst.gameRoot, folder);
+      if (!fs.existsSync(folderDir)) continue;
+      for (const entry of this.listPackwizEntries(folderDir, folder)) {
+        if (!entry.installedFilename || !entry.meta.downloadUrl) continue;
+        let urlOk = false;
+        try {
+          const u = new URL(entry.meta.downloadUrl);
+          urlOk = u.protocol === "https:" && options.allowedDownloadHosts.has(u.hostname.toLowerCase());
+        } catch {
+          urlOk = false;
+        }
+        if (!urlOk) continue;
+
+        const diskPath = path.join(folderDir, entry.installedFilename);
+        if (!fs.existsSync(diskPath) || fs.lstatSync(diskPath).isSymbolicLink() || !fs.statSync(diskPath).isFile()) {
+          continue;
+        }
+        const raw = fs.readFileSync(diskPath);
+        const sha1 = crypto.createHash("sha1").update(raw).digest("hex");
+        const sha512 = crypto.createHash("sha512").update(raw).digest("hex");
+        const isDisabled = !entry.enabled && entry.installedFilename.endsWith(".disabled");
+        const outFilename = optionalFiles && isDisabled ? entry.installedFilename.slice(0, -9) : entry.installedFilename;
+        const relOut = `${folder}/${outFilename}`;
+        const side = entry.meta.side;
+        const baseEnv = optionalFiles && isDisabled ? "optional" : "required";
+        const env = {
+          client: side === "server" ? "unsupported" : baseEnv,
+          server: side === "client" ? "unsupported" : baseEnv,
+        };
+
+        mrpackFiles.push({
+          path: relOut,
+          hashes: { sha1, sha512 },
+          env,
+          downloads: [entry.meta.downloadUrl],
+          fileSize: raw.length,
+        });
+        indexedRelSet.add(`${folder}/${entry.installedFilename}`);
+      }
+    }
+
+    const skipTopDirs = new Set(["logs", "crash-reports", ".cache", ".fabric", ".quilt", ".tmp"]);
+    if (!includeSaves) skipTopDirs.add("saves");
+    const overrideEntries: Array<{ name: string; content: Buffer }> = [];
+    let totalOverrideBytes = 0;
+
+    const collectOverrides = (dir: string, relPrefix: string) => {
+      if (!fs.existsSync(dir)) return;
+      for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (dirent.isSymbolicLink()) continue;
+        if (dirent.name === ".DS_Store" || dirent.name.toLowerCase() === "thumbs.db") continue;
+        if (dirent.name.startsWith(".prism-mcp-") || dirent.name.endsWith(".tmp")) continue;
+        const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+        const full = path.join(dir, dirent.name);
+        if (dirent.isDirectory()) {
+          if (!relPrefix && skipTopDirs.has(dirent.name)) continue;
+          if (dirent.name === ".index") continue;
+          collectOverrides(full, rel);
+        } else if (dirent.isFile()) {
+          if (dirent.name.endsWith(".pw.toml")) continue;
+          if (indexedRelSet.has(rel)) continue;
+          assertWithinRoots(full, [inst.gameRoot]);
+          const stat = fs.statSync(full);
+          totalOverrideBytes += stat.size;
+          if (totalOverrideBytes > maxArchiveBytes || overrideEntries.length >= 10_000) {
+            throw new PrismMcpError(
+              "EXPORT_TOO_LARGE",
+              `Instance overrides exceed safety cap (${maxArchiveBytes} bytes or 10,000 entries).`
+            );
+          }
+          if (!dryRun) {
+            overrideEntries.push({
+              name: `overrides/${rel}`,
+              content: fs.readFileSync(full),
+            });
+          } else {
+            overrideEntries.push({ name: `overrides/${rel}`, content: Buffer.alloc(0) });
+          }
+        }
+      }
+    };
+    if (fs.existsSync(inst.gameRoot)) {
+      collectOverrides(inst.gameRoot, "");
+    }
+
+    if (dryRun) {
+      return {
+        dry_run: true,
+        exported: false,
+        instance_id: inst.summary.id,
+        output_path: destPath,
+        existing_output_exists: existingOutput,
+        pack_name: packName,
+        version_id: versionId,
+        summary,
+        dependencies,
+        indexed_file_count: mrpackFiles.length,
+        override_file_count: overrideEntries.length,
+        total_override_bytes: totalOverrideBytes,
+        indexed_files: mrpackFiles.map((f) => ({ path: f.path, size_bytes: f.fileSize, env: f.env })),
+      };
+    }
+
+    const indexObj: Record<string, unknown> = {
+      formatVersion: 1,
+      game: "minecraft",
+      versionId,
+      name: packName,
+      ...(summary ? { summary } : {}),
+      dependencies,
+      files: mrpackFiles,
+    };
+    const zipBuf = buildZipBuffer([
+      { name: "modrinth.index.json", content: JSON.stringify(indexObj, null, 2) },
+      ...overrideEntries,
+    ]);
+    const sha512 = crypto.createHash("sha512").update(zipBuf).digest("hex");
+
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    const tmpZipPath = this.assertWritePath(path.join(path.dirname(destPath), `.prism-mcp-export-${crypto.randomUUID()}.tmp`));
+    let replacedTrashPath: string | undefined;
+    try {
+      fs.writeFileSync(tmpZipPath, zipBuf);
+      if (existingOutput && overwrite) {
+        const trashDir = this.allocateTrashDir(path.basename(destPath));
+        replacedTrashPath = this.assertWritePath(path.join(trashDir, path.basename(destPath)));
+        this.renameIntoTrash(destPath, replacedTrashPath);
+      }
+      fs.renameSync(tmpZipPath, destPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpZipPath)) fs.rmSync(tmpZipPath, { force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    return {
+      dry_run: false,
+      exported: true,
+      instance_id: inst.summary.id,
+      output_path: destPath,
+      existing_output_exists: existingOutput,
+      pack_name: packName,
+      version_id: versionId,
+      summary,
+      dependencies,
+      indexed_file_count: mrpackFiles.length,
+      override_file_count: overrideEntries.length,
+      total_override_bytes: totalOverrideBytes,
+      size_bytes: zipBuf.length,
+      sha512,
+      ...(replacedTrashPath ? { replaced_trash_path: replacedTrashPath } : {}),
+      indexed_files: mrpackFiles.map((f) => ({ path: f.path, size_bytes: f.fileSize, env: f.env })),
     };
   }
 

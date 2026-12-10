@@ -466,4 +466,44 @@ describe("OS process parsers & get_launch_status", () => {
     expect(res.evidence[0]).toContain("org.prismlauncher.EntryPoint");
     expect(res.evidence[0].length).toBeLessThan(600);
   });
+
+  it("reports running='unknown' and confidence='unknown' when process probe fails", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prism-probe-fail-"));
+    try {
+      const lockPath = path.join(tmp, "pl9999-lockfile");
+      fs.writeFileSync(lockPath, "4321\nPrismLauncher\nhost\n");
+
+      const status = await checkPrismRunning({
+        tmpDir: tmp,
+        probeProcessesFn: async () => {
+          throw new Error("Get-CimInstance failed");
+        },
+      });
+      expect(status.running).toBe("unknown");
+      expect(status.confidence).toBe("unknown");
+      expect(status.signals).toEqual(["process_probe_failed", "lockfile_stale_or_unverified"]);
+      expect(status.lockfiles[0].pid_alive).toBeNull();
+      expect(status.note).toContain("Get-CimInstance failed");
+
+      expect(() => parseWindowsCimJson("not valid json")).toThrow();
+      expect(() => readLinuxProcProcesses(path.join(tmp, "missing-proc"))).toThrow();
+
+      const config = resolveConfig({ env: { PRISM_DATA_DIR: FIXTURE_DATA_DIR, PRISM_BIN: "/mock/prism" } });
+      const fileAdapter = new FileAdapter(config);
+      const cliAdapter = new CliAdapter(config, fileAdapter, {
+        probeProcessesFn: async () => {
+          throw new Error("probe boom");
+        },
+        binaryExistsFn: () => true,
+        tmpDir: tmp,
+      });
+      const launchStatus = await cliAdapter.getLaunchStatus("fabric-1.21.4");
+      expect(launchStatus.state).toBe("unknown");
+      expect(launchStatus.prism_running).toBe("unknown");
+      expect(launchStatus.confidence).toBe("unknown");
+      expect(launchStatus.prism_signals).toContain("process_probe_failed");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

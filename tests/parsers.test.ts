@@ -347,6 +347,29 @@ describe("real-data parser regression cases", () => {
     expect(parsed.seed).toBe("5136441136871056629");
   });
 
+  it("preserves '#' inside unquoted QSettings INI values while still stripping ';' inline comments", () => {
+    const raw = [
+      "[General]",
+      "ConfigVersion=1.3",
+      "name=Pack #1",
+      "color=#ff8800",
+      "mixed=keep#this ; drop this comment",
+      "b=a\\nb\\t\\n\\\\C:\\\\Program files\\\\#thisIsNotAComment",
+      "",
+    ].join("\n");
+
+    const doc = parseIni(raw);
+    expect(getIniValue(doc, "name")).toBe("Pack #1");
+    expect(getIniValue(doc, "color")).toBe("#ff8800");
+    expect(getIniValue(doc, "mixed")).toBe("keep#this");
+    expect(getIniValue(doc, "b")).toBe("a\nb\t\n\\C:\\Program files\\#thisIsNotAComment");
+
+    setIniValue(doc, "name", "Updated #2");
+    const serialized = serializeIni(doc);
+    expect(getIniValue(parseIni(serialized), "name")).toBe("Updated #2");
+    expect(getIniValue(parseIni(serialized), "color")).toBe("#ff8800");
+  });
+
   it("reads fabric.mod.json from large mod jars exceeding 10,000 zip entries", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prism-bigjar-"));
     try {

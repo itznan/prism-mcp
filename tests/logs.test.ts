@@ -154,6 +154,44 @@ describe("get_instance_logs tool", () => {
         });
         expect(missingCrash.isError).toBe(true);
         expect(((missingCrash.content as Array<{ text?: string }>)[0]?.text ?? "")).toContain("get_instance_logs");
+
+        // hs_err_pid traversal attempts must be blocked while plain hs_err_pid filename works
+        const gameRoot = path.join(tmp, "instances", "big", "minecraft");
+        fs.writeFileSync(path.join(gameRoot, "options.txt"), "fov:1.0\n");
+        fs.writeFileSync(path.join(gameRoot, "hs_err_pid4242.log"), "# A fatal error has been detected\n");
+
+        for (const badFile of [
+          "hs_err_pid/../options.txt",
+          "hs_err_pid\\..\\options.txt",
+          "hs_err_pid/sub/hs_err_pid1.log",
+          "crash-reports/hs_err_pid/../options.txt",
+        ]) {
+          for (const logType of ["latest", "crash_report"] as const) {
+            const badRes = await client.callTool({
+              name: "get_instance_logs",
+              arguments: { instance_id: "big", log_type: logType, file: badFile },
+            });
+            expect(badRes.isError).toBe(true);
+          }
+        }
+
+        const hsLatest = parseToolJson(
+          (await client.callTool({
+            name: "get_instance_logs",
+            arguments: { instance_id: "big", log_type: "latest", file: "hs_err_pid4242.log" },
+          })) as { content: Array<{ type: string; text?: string }> }
+        );
+        expect(hsLatest.file).toBe("hs_err_pid4242.log");
+        expect(String(hsLatest.content)).toContain("fatal error");
+
+        const hsCrash = parseToolJson(
+          (await client.callTool({
+            name: "get_instance_logs",
+            arguments: { instance_id: "big", log_type: "crash_report", file: "hs_err_pid4242.log" },
+          })) as { content: Array<{ type: string; text?: string }> }
+        );
+        expect(hsCrash.file).toBe("hs_err_pid4242.log");
+        expect(String(hsCrash.content)).toContain("fatal error");
       } finally {
         await close();
       }

@@ -42,7 +42,7 @@ export interface LaunchInstanceResult {
   instance_id: string;
   cli_pid: number | null;
   forwarded_to_running_instance: boolean;
-  prism_running: boolean;
+  prism_running: boolean | "unknown";
   confidence: RunningConfidence;
   prism_signals: PrismRunningSignal[];
   lockfiles: LockfileInfo[];
@@ -60,7 +60,7 @@ export interface LaunchStatusResult {
   state: LaunchState;
   state_reason: string;
   jvm_pid: number | null;
-  prism_running: boolean;
+  prism_running: boolean | "unknown";
   confidence: RunningConfidence;
   prism_signals: PrismRunningSignal[];
   lockfiles: LockfileInfo[];
@@ -359,10 +359,16 @@ export class CliAdapter {
 
   async getLaunchStatus(instanceId: string): Promise<LaunchStatusResult> {
     const inst = this.fileAdapter.resolveInstance(instanceId);
-    const processes = await this.probeProcessesFn();
+    let processes: ProcessInfo[] = [];
+    let probeError: unknown = null;
+    try {
+      processes = await this.probeProcessesFn();
+    } catch (err) {
+      probeError = err;
+    }
     const runningStatus = await checkPrismRunning({
       platform: this.platform,
-      probeProcessesFn: async () => processes,
+      probeProcessesFn: probeError ? async () => { throw probeError; } : async () => processes,
       tmpDir: this.tmpDir,
     });
 
@@ -470,7 +476,7 @@ export class CliAdapter {
       };
     }
 
-    if (lastLauncherEvent === "launching" && runningStatus.confidence !== "confirmed") {
+    if (!probeError && lastLauncherEvent === "launching" && runningStatus.confidence !== "confirmed") {
       if (lastLauncherLine) evidence.push(`Launcher log: ${lastLauncherLine}`);
       if (latestStat) evidence.push(`latest.log last modified at ${new Date(latestStat.mtimeMs).toISOString()}`);
       evidence.push("No active Prism Launcher or instance JVM process remains running.");
@@ -510,9 +516,15 @@ export class CliAdapter {
       };
     }
 
-    evidence.push(
-      `Checked ${processes.length} OS processes for java/javaw containing '${inst.instanceRoot}/natives' and 'org.prismlauncher.EntryPoint': none matched`
-    );
+    if (probeError) {
+      evidence.push(
+        `OS process probe failed (${probeError instanceof Error ? probeError.message : String(probeError)}); running JVM/Prism state is unknown`
+      );
+    } else {
+      evidence.push(
+        `Checked ${processes.length} OS processes for java/javaw containing '${inst.instanceRoot}/natives' and 'org.prismlauncher.EntryPoint': none matched`
+      );
+    }
     if (!latestExists) {
       evidence.push("logs/latest.log does not exist");
     } else if (latestStat) {
@@ -522,8 +534,9 @@ export class CliAdapter {
     return {
       instance_id: inst.summary.id,
       state: "unknown",
-      state_reason:
-        "No active Minecraft JVM matched this instance, and there is no recent launch session or clear stop/exit marker in logs.",
+      state_reason: probeError
+        ? "OS process probe failed, so active Minecraft JVM / Prism Launcher processes could not be verified."
+        : "No active Minecraft JVM matched this instance, and there is no recent launch session or clear stop/exit marker in logs.",
       jvm_pid: null,
       prism_running: runningStatus.running,
       confidence: runningStatus.confidence,

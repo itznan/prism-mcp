@@ -29,6 +29,8 @@ export function buildRunningWarnings(status: RunningPrismStatus, jvmPid: number 
     warnings.push(
       `Unverified or possibly stale Prism lockfile detected (${paths}); no Prism OS process confirmed.`
     );
+  } else if (status.confidence === "unknown" || status.running === "unknown") {
+    warnings.push(status.note);
   }
   return warnings;
 }

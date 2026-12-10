@@ -10,6 +10,12 @@ export interface PackwizIndexMeta {
   mcVersions?: string[];
   releaseType?: string;
   versionNumber?: string;
+  dependencies?: PackwizDependencyEntry[];
+  lockUpdate?: boolean;
+  downloadMode?: string;
+  downloadUrl?: string;
+  hashFormat?: string;
+  hash?: string;
   provider?: "modrinth" | "curseforge";
   projectId?: string;
   versionId?: string;
@@ -144,6 +150,32 @@ export function parsePackwizToml(tomlText: string): PackwizIndexMeta | null {
     if (typeof raw["x-prismlauncher-version-number"] === "string") {
       meta.versionNumber = raw["x-prismlauncher-version-number"];
     }
+    if (typeof raw["x-prismlauncher-lock-update"] === "boolean") {
+      meta.lockUpdate = raw["x-prismlauncher-lock-update"];
+    }
+    if (Array.isArray(raw["x-prismlauncher-dependencies"])) {
+      const deps: PackwizDependencyEntry[] = [];
+      for (const d of raw["x-prismlauncher-dependencies"]) {
+        if (!d || typeof d !== "object") continue;
+        const rec = d as Record<string, unknown>;
+        if (rec.addonId !== undefined && typeof rec.type === "string") {
+          deps.push({
+            addonId: String(rec.addonId),
+            type: rec.type,
+            ...(typeof rec.version === "string" && rec.version ? { version: rec.version } : {}),
+          });
+        }
+      }
+      meta.dependencies = deps;
+    }
+
+    if (raw.download && typeof raw.download === "object") {
+      const dl = raw.download as Record<string, unknown>;
+      if (typeof dl.mode === "string") meta.downloadMode = dl.mode;
+      if (typeof dl.url === "string") meta.downloadUrl = dl.url;
+      if (typeof dl["hash-format"] === "string") meta.hashFormat = dl["hash-format"];
+      if (typeof dl.hash === "string") meta.hash = dl.hash;
+    }
 
     const update = raw.update;
     if (update && typeof update === "object") {
@@ -165,4 +197,10 @@ export function parsePackwizToml(tomlText: string): PackwizIndexMeta | null {
   } catch {
     return null;
   }
+}
+
+export function setPackwizTomlLockUpdate(tomlText: string, locked: boolean): string {
+  const raw = parseToml(tomlText) as Record<string, unknown>;
+  raw["x-prismlauncher-lock-update"] = locked;
+  return stringifyToml(raw);
 }

@@ -26,7 +26,7 @@ export interface ServerDeps {
 export function createServer(config: PrismConfig, deps: ServerDeps = {}): McpServer {
   const server = new McpServer({
     name: "prism-mcp",
-    version: "0.1.0",
+    version: "0.2.0",
   });
 
   const fileAdapter = deps.fileAdapter ?? new FileAdapter(config);

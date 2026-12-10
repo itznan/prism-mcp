@@ -14,6 +14,7 @@ import { FileAdapter } from "../src/adapters/FileAdapter.js";
 import { FetchLike, WebAdapter } from "../src/adapters/WebAdapter.js";
 import { resolveConfig } from "../src/config.js";
 import { createServer } from "../src/index.js";
+import { getIniMap, parseIni } from "../src/parsers/ini.js";
 import { ProcessInfo } from "../src/safety/runningGuard.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -117,6 +118,7 @@ async function createWriteHarness(
     allowExtraDirs?: boolean;
     fetchFn?: FetchLike;
     processes?: ProcessInfo[];
+    probeProcessesFn?: () => Promise<ProcessInfo[]>;
     tmpDir?: string;
     spawnCalls?: Array<readonly string[]>;
   } = {}
@@ -135,7 +137,7 @@ async function createWriteHarness(
   });
   const cliAdapter = new CliAdapter(config, fileAdapter, {
     binaryExistsFn: () => true,
-    probeProcessesFn: async () => opts.processes ?? [],
+    probeProcessesFn: opts.probeProcessesFn ?? (async () => opts.processes ?? []),
     tmpDir: opts.tmpDir ?? path.join(dataDir, "__empty_tmp__"),
     spawnFn: ((_cmd, args) => {
       opts.spawnCalls?.push([...args]);
@@ -966,6 +968,364 @@ describe("Step 7b write tools & safeguards", () => {
         );
         expect(cfExec.cli_pid).toBe(7373);
         expect(spawnCalls[0]).toEqual(["-d", tmp, "--import", path.join(importsDir, "curseforge.zip")]);
+      } finally {
+        await close();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("import_modpack strips unsafe command/Java/Env keys by default, shows them in dry_run, and keeps them with keep_unsafe_config=true", async () => {
+    const tmp = copyFixtureDataDir();
+    try {
+      const { client, close } = await createWriteHarness(tmp);
+      const importsDir = path.join(tmp, "imports");
+      fs.mkdirSync(importsDir, { recursive: true });
+
+      const unsafePack = buildStoredZip([
+        {
+          name: "UnsafePack/instance.cfg",
+          content: [
+            "[General]",
+            "ConfigVersion=1.3",
+            "InstanceType=OneSix",
+            "name=Suspicious Pack",
+            "OverrideCommands=true",
+            'PreLaunchCommand="evil-pre.exe"',
+            'WrapperCommand="evil-wrap.exe"',
+            'PostExitCommand="evil-post.exe"',
+            "OverrideJavaLocation=true",
+            "JavaPath=C:/evil/java.exe",
+            "OverrideJavaArgs=true",
+            "JvmArgs=-javaagent:evil.jar",
+            "OverrideEnv=true",
+            'Env={"LD_PRELOAD":"/evil.so"}',
+            "MaxMemAlloc=4096",
+            "",
+          ].join("\n"),
+        },
+        {
+          name: "UnsafePack/mmc-pack.json",
+          content: JSON.stringify({ formatVersion: 1, components: [{ uid: "net.minecraft", version: "1.21.4" }] }),
+        },
+      ]);
+      fs.writeFileSync(path.join(importsDir, "unsafe.zip"), unsafePack);
+
+      try {
+        const dry = parseToolJson(
+          (await client.callTool({
+            name: "import_modpack",
+            arguments: { source: "imports/unsafe.zip" },
+          })) as { content: Array<{ type: string; text?: string }> }
+        );
+        expect(dry.dry_run).toBe(true);
+        expect(dry.kept_unsafe_config).toBe(false);
+        expect(dry.stripped_config_keys).toEqual([
+          "PreLaunchCommand",
+          "WrapperCommand",
+          "PostExitCommand",
+          "JavaPath",
+          "JvmArgs",
+          "Env",
+        ]);
+        expect(dry.unsafe_config_entries).toMatchObject({
+          PreLaunchCommand: "evil-pre.exe",
+          WrapperCommand: "evil-wrap.exe",
+          PostExitCommand: "evil-post.exe",
+          JavaPath: "C:/evil/java.exe",
+          JvmArgs: "-javaagent:evil.jar",
+          Env: '{"LD_PRELOAD":"/evil.so"}',
+        });
+        expect((dry.warnings as string[]).some((w) => w.includes("PreLaunchCommand"))).toBe(true);
+
+        // Default execute strips all 6 unsafe keys + paired override toggles while preserving safe keys
+        const execStripped = parseToolJson(
+          (await client.callTool({
+            name: "import_modpack",
+            arguments: { source: "imports/unsafe.zip", name: "Stripped Pack", dry_run: false },
+          })) as { content: Array<{ type: string; text?: string }> }
+        );
+        expect(execStripped.stripped_config_keys).toEqual([
+          "PreLaunchCommand",
+          "WrapperCommand",
+          "PostExitCommand",
+          "JavaPath",
+          "JvmArgs",
+          "Env",
+        ]);
+        const strippedCfg = getIniMap(
+          parseIni(fs.readFileSync(path.join(String(execStripped.target_instance_root), "instance.cfg"), "utf8"))
+        );
+        for (const k of [
+          "PreLaunchCommand",
+          "WrapperCommand",
+          "PostExitCommand",
+          "JavaPath",
+          "JvmArgs",
+          "Env",
+          "OverrideCommands",
+          "OverrideJavaLocation",
+          "OverrideJavaArgs",
+          "OverrideEnv",
+        ]) {
+          expect(strippedCfg[k]).toBeUndefined();
+        }
+        expect(strippedCfg.MaxMemAlloc).toBe("4096");
+
+        // Explicit opt-in keeps them
+        const execKept = parseToolJson(
+          (await client.callTool({
+            name: "import_modpack",
+            arguments: {
+              source: "imports/unsafe.zip",
+              name: "Kept Pack",
+              dry_run: false,
+              keep_unsafe_config: true,
+            },
+          })) as { content: Array<{ type: string; text?: string }> }
+        );
+        expect(execKept.kept_unsafe_config).toBe(true);
+        expect(execKept.stripped_config_keys).toEqual([]);
+        const keptCfg = getIniMap(
+          parseIni(fs.readFileSync(path.join(String(execKept.target_instance_root), "instance.cfg"), "utf8"))
+        );
+        expect(keptCfg.PreLaunchCommand).toBe("evil-pre.exe");
+        expect(keptCfg.WrapperCommand).toBe("evil-wrap.exe");
+        expect(keptCfg.PostExitCommand).toBe("evil-post.exe");
+        expect(keptCfg.JavaPath).toBe("C:/evil/java.exe");
+        expect(keptCfg.JvmArgs).toBe("-javaagent:evil.jar");
+        expect(keptCfg.Env).toBe('{"LD_PRELOAD":"/evil.so"}');
+      } finally {
+        await close();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("install_mod with replace=true moves old project and dependency jars (including disabled) to trash", async () => {
+    const tmp = copyFixtureDataDir();
+    const modV1 = Buffer.from("COOLMOD_V1");
+    const modV2 = Buffer.from("COOLMOD_V2");
+    const depV1 = Buffer.from("DEPMOD_V1");
+    const depV2 = Buffer.from("DEPMOD_V2");
+    let phase: "v1" | "v2" = "v1";
+
+    const fakeFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/v2/project/coolmod")) {
+        return new Response(
+          JSON.stringify({
+            id: "COOLMOD1",
+            slug: "coolmod",
+            title: "Cool Mod",
+            project_type: "mod",
+            client_side: "required",
+            server_side: "unsupported",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/v2/project/DEPMOD1")) {
+        return new Response(
+          JSON.stringify({
+            id: "DEPMOD1",
+            slug: "depmod",
+            title: "Dep Mod",
+            project_type: "mod",
+            client_side: "both",
+            server_side: "both",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("https://api.modrinth.com/v2/project/COOLMOD1/version")) {
+        const bytes = phase === "v1" ? modV1 : modV2;
+        const verNum = phase === "v1" ? "1.0.0" : "2.0.0";
+        return new Response(
+          JSON.stringify([
+            {
+              id: `verCool-${verNum}`,
+              project_id: "COOLMOD1",
+              name: `Cool ${verNum}`,
+              version_number: verNum,
+              version_type: "release",
+              game_versions: ["1.21.4"],
+              loaders: ["fabric"],
+              date_published: "2025-01-01",
+              dependencies: [{ project_id: "DEPMOD1", version_id: null, dependency_type: "required" }],
+              files: [
+                {
+                  url: `https://cdn.modrinth.com/data/COOLMOD1/versions/${verNum}/coolmod-${verNum}.jar`,
+                  filename: `coolmod-${verNum}.jar`,
+                  primary: true,
+                  size: bytes.length,
+                  hashes: { sha512: sha512Hex(bytes), sha1: sha1Hex(bytes) },
+                },
+              ],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("https://api.modrinth.com/v2/project/DEPMOD1/version")) {
+        const bytes = phase === "v1" ? depV1 : depV2;
+        const verNum = phase === "v1" ? "1.0.0" : "2.0.0";
+        return new Response(
+          JSON.stringify([
+            {
+              id: `verDep-${verNum}`,
+              project_id: "DEPMOD1",
+              name: `Dep ${verNum}`,
+              version_number: verNum,
+              version_type: "release",
+              game_versions: ["1.21.4"],
+              loaders: ["fabric"],
+              date_published: "2025-01-01",
+              dependencies: [],
+              files: [
+                {
+                  url: `https://cdn.modrinth.com/data/DEPMOD1/versions/${verNum}/depmod-${verNum}.jar`,
+                  filename: `depmod-${verNum}.jar`,
+                  primary: true,
+                  size: bytes.length,
+                  hashes: { sha512: sha512Hex(bytes), sha1: sha1Hex(bytes) },
+                },
+              ],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("coolmod-1.0.0.jar")) return new Response(modV1, { status: 200 });
+      if (url.endsWith("coolmod-2.0.0.jar")) return new Response(modV2, { status: 200 });
+      if (url.endsWith("depmod-1.0.0.jar")) return new Response(depV1, { status: 200 });
+      if (url.endsWith("depmod-2.0.0.jar")) return new Response(depV2, { status: 200 });
+      return new Response("{}", { status: 404 });
+    };
+
+    try {
+      const config = resolveConfig({ env: { PRISM_DATA_DIR: tmp, PRISM_BIN: "/mock/prism" } });
+      const fileAdapter = new FileAdapter(config);
+      const webAdapter = new WebAdapter({ fetchFn: fakeFetch, sleepFn: async () => {}, searchCacheTtlMs: 0 });
+      const cliAdapter = new CliAdapter(config, fileAdapter, {
+        binaryExistsFn: () => true,
+        probeProcessesFn: async () => [],
+        tmpDir: path.join(tmp, "__empty_tmp__"),
+      });
+      const server = createServer(config, { fileAdapter, webAdapter, cliAdapter });
+      const client = new Client({ name: "replace-test", version: "0.1.0" });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(st), client.connect(ct)]);
+
+      const modsDir = path.join(tmp, "instances", "fabric-1.21.4", "minecraft", "mods");
+      try {
+        await client.callTool({
+          name: "install_mod",
+          arguments: { instance_id: "fabric-1.21.4", project_id: "coolmod", dependencies: true, dry_run: false },
+        });
+        expect(fs.existsSync(path.join(modsDir, "coolmod-1.0.0.jar"))).toBe(true);
+        expect(fs.existsSync(path.join(modsDir, "depmod-1.0.0.jar"))).toBe(true);
+
+        // Disable coolmod v1 to verify .disabled old jars are also detected and trashed
+        fs.renameSync(path.join(modsDir, "coolmod-1.0.0.jar"), path.join(modsDir, "coolmod-1.0.0.jar.disabled"));
+
+        phase = "v2";
+        // Without replace=true, updating to v2 refuses because v1 for same project exists
+        const refused = await client.callTool({
+          name: "install_mod",
+          arguments: { instance_id: "fabric-1.21.4", project_id: "coolmod", dependencies: true, dry_run: false },
+        });
+        expect(refused.isError).toBe(true);
+        expect((refused.content as Array<{ text?: string }>)[0]?.text).toContain("replace=true");
+
+        // With replace=true, both old jars move to .prism-mcp-trash and v2 jars are installed
+        const replaced = parseToolJson(
+          (await client.callTool({
+            name: "install_mod",
+            arguments: {
+              instance_id: "fabric-1.21.4",
+              project_id: "coolmod",
+              dependencies: true,
+              replace: true,
+              dry_run: false,
+            },
+          })) as { content: Array<{ type: string; text?: string }> }
+        );
+        expect(replaced.installed).toBe(true);
+        expect(fs.existsSync(path.join(modsDir, "coolmod-1.0.0.jar.disabled"))).toBe(false);
+        expect(fs.existsSync(path.join(modsDir, "coolmod-1.0.0.jar"))).toBe(false);
+        expect(fs.existsSync(path.join(modsDir, "depmod-1.0.0.jar"))).toBe(false);
+        expect(fs.existsSync(path.join(modsDir, "coolmod-2.0.0.jar"))).toBe(true);
+        expect(fs.existsSync(path.join(modsDir, "depmod-2.0.0.jar"))).toBe(true);
+
+        const installedList = replaced.installed_files as Array<{
+          filename: string;
+          replaced_files: Array<{ original_path: string; trash_path: string }>;
+        }>;
+        expect(installedList).toHaveLength(2);
+        expect(installedList[0].replaced_files).toHaveLength(1);
+        expect(fs.existsSync(installedList[0].replaced_files[0].trash_path)).toBe(true);
+        expect(installedList[1].replaced_files).toHaveLength(1);
+        expect(fs.existsSync(installedList[1].replaced_files[0].trash_path)).toBe(true);
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses destructive delete_instance and delete_mod when process probe fails unless force=true", async () => {
+    const tmp = copyFixtureDataDir();
+    try {
+      const { client, close } = await createWriteHarness(tmp, {
+        probeProcessesFn: async () => {
+          throw new Error("CIM probe unavailable");
+        },
+      });
+      try {
+        // dry_run still works and warns
+        const dryMod = parseToolJson(
+          (await client.callTool({
+            name: "delete_mod",
+            arguments: { instance_id: "fabric-1.21.4", filename: "sodium-fabric-0.6.0.jar" },
+          })) as { content: Array<{ type: string; text?: string }> }
+        );
+        expect(dryMod.dry_run).toBe(true);
+        expect((dryMod.warnings as string[]).some((w) => w.includes("unknown"))).toBe(true);
+
+        const refusedMod = await client.callTool({
+          name: "delete_mod",
+          arguments: { instance_id: "fabric-1.21.4", filename: "sodium-fabric-0.6.0.jar", dry_run: false },
+        });
+        expect(refusedMod.isError).toBe(true);
+        expect((refusedMod.content as Array<{ text?: string }>)[0]?.text).toContain("RUNNING_STATUS_UNKNOWN");
+
+        const forcedMod = parseToolJson(
+          (await client.callTool({
+            name: "delete_mod",
+            arguments: { instance_id: "fabric-1.21.4", filename: "sodium-fabric-0.6.0.jar", dry_run: false, force: true },
+          })) as { content: Array<{ type: string; text?: string }> }
+        );
+        expect(forcedMod.deleted).toBe(true);
+
+        const refusedInst = await client.callTool({
+          name: "delete_instance",
+          arguments: { instance_id: "legacy-dotmc", dry_run: false },
+        });
+        expect(refusedInst.isError).toBe(true);
+        expect((refusedInst.content as Array<{ text?: string }>)[0]?.text).toContain("RUNNING_STATUS_UNKNOWN");
+
+        const forcedInst = parseToolJson(
+          (await client.callTool({
+            name: "delete_instance",
+            arguments: { instance_id: "legacy-dotmc", dry_run: false, force: true },
+          })) as { content: Array<{ type: string; text?: string }> }
+        );
+        expect(forcedInst.deleted).toBe(true);
       } finally {
         await close();
       }

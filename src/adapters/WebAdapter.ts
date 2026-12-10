@@ -240,7 +240,7 @@ export class WebAdapter {
     this.maxRetries = options.maxRetries ?? 2;
     this.metaCacheTtlMs = options.metaCacheTtlMs ?? 10 * 60 * 1000;
     this.searchCacheTtlMs = options.searchCacheTtlMs ?? 2 * 60 * 1000;
-    this.userAgent = options.userAgent ?? "prism-mcp/0.1.0 (local MCP server)";
+    this.userAgent = options.userAgent ?? "prism-mcp/0.2.0 (local MCP server)";
   }
 
   clearCache(): void {
@@ -656,6 +656,8 @@ export class WebAdapter {
     const allowedHosts = options.allowedHosts ?? MODRINTH_CDN_HOSTS;
     const maxBytes = options.maxBytes ?? 100 * 1024 * 1024;
     const timeoutMs = options.timeoutMs ?? 60_000;
+    const maxRedirects = 5;
+    const redirectStatuses = new Set([301, 302, 303, 307, 308]);
     this.validateDownloadUrl(urlStr, allowedHosts);
 
     fs.mkdirSync(path.dirname(destTempPath), { recursive: true });
@@ -664,18 +666,49 @@ export class WebAdapter {
 
     let outStream: fs.WriteStream | null = null;
     try {
-      const response = await this.fetchFn(urlStr, {
-        method: "GET",
-        headers: { "User-Agent": this.userAgent },
-        signal: controller.signal,
-      });
+      let currentUrl = urlStr;
+      let response: Response;
+      for (let redirects = 0; ; redirects++) {
+        this.validateDownloadUrl(currentUrl, allowedHosts);
+        response = await this.fetchFn(currentUrl, {
+          method: "GET",
+          headers: { "User-Agent": this.userAgent },
+          signal: controller.signal,
+          redirect: "manual",
+        });
+
+        if (response.redirected && response.url) {
+          this.validateDownloadUrl(response.url, allowedHosts);
+        }
+
+        if (redirectStatuses.has(response.status)) {
+          const location = response.headers.get("location");
+          await response.body?.cancel().catch(() => {});
+          if (!location) {
+            throw new PrismMcpError(
+              "DOWNLOAD_HTTP_ERROR",
+              `Redirect HTTP ${response.status} missing Location header for '${currentUrl}'.`
+            );
+          }
+          if (redirects >= maxRedirects) {
+            throw new PrismMcpError(
+              "DOWNLOAD_HTTP_ERROR",
+              `Too many redirects (${maxRedirects}) downloading '${urlStr}'.`
+            );
+          }
+          currentUrl = new URL(location, currentUrl).toString();
+          this.validateDownloadUrl(currentUrl, allowedHosts);
+          continue;
+        }
+        break;
+      }
 
       if (!response.ok) {
         if (response.status === 429) {
           const retrySec = parseRetryAfterSeconds(response.headers.get("retry-after"), this.nowFn()) ?? 5;
           throw new PrismMcpError("RATE_LIMITED", `Download rate limited; retry after ${retrySec} s.`);
         }
-        throw new PrismMcpError("DOWNLOAD_HTTP_ERROR", `Download failed with HTTP ${response.status} for '${urlStr}'.`);
+        throw new PrismMcpError("DOWNLOAD_HTTP_ERROR", `Download failed with HTTP ${response.status} for '${currentUrl}'.`);
       }
 
       const contentLenRaw = response.headers.get("content-length");
@@ -690,6 +723,42 @@ export class WebAdapter {
       const sha1Hash = crypto.createHash("sha1");
       outStream = fs.createWriteStream(destTempPath);
 
+      let streamError: Error | null = null;
+      let onStreamError: ((err: Error) => void) | null = null;
+      outStream.on("error", (err) => {
+        streamError = err;
+        const cb = onStreamError;
+        onStreamError = null;
+        cb?.(err);
+      });
+
+      const writeChunk = (chunk: Buffer): Promise<void> =>
+        new Promise<void>((res, rej) => {
+          if (streamError) {
+            rej(streamError);
+            return;
+          }
+          let settled = false;
+          const finish = (err?: Error | null) => {
+            if (settled) return;
+            settled = true;
+            outStream?.off("drain", onDrain);
+            if (onStreamError === finishErr) onStreamError = null;
+            if (err) rej(err);
+            else res();
+          };
+          const finishErr = (err: Error) => finish(err);
+          const onDrain = () => finish();
+          onStreamError = finishErr;
+          const ok = outStream!.write(chunk, (err) => {
+            if (err) finish(err);
+            else if (ok) finish();
+          });
+          if (!ok && !settled) {
+            outStream!.once("drain", onDrain);
+          }
+        });
+
       let bytesWritten = 0;
       const body = response.body;
       if (!body) {
@@ -700,38 +769,58 @@ export class WebAdapter {
         }
         sha512Hash.update(buf);
         sha1Hash.update(buf);
-        await new Promise<void>((res, rej) => {
-          outStream!.write(buf, (err) => (err ? rej(err) : res()));
-        });
+        await writeChunk(buf);
       } else {
         const reader = body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value || value.byteLength === 0) continue;
-          bytesWritten += value.byteLength;
-          if (bytesWritten > maxBytes) {
-            await reader.cancel().catch(() => {});
-            throw new PrismMcpError(
-              "DOWNLOAD_TOO_LARGE",
-              `Download exceeded cap of ${maxBytes} bytes.`
-            );
-          }
-          const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-          sha512Hash.update(chunk);
-          sha1Hash.update(chunk);
-          await new Promise<void>((res, rej) => {
-            if (!outStream!.write(chunk, (err) => (err ? rej(err) : undefined))) {
-              outStream!.once("drain", res);
-            } else {
-              res();
+        try {
+          while (true) {
+            if (streamError) throw streamError;
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            bytesWritten += value.byteLength;
+            if (bytesWritten > maxBytes) {
+              await reader.cancel().catch(() => {});
+              throw new PrismMcpError(
+                "DOWNLOAD_TOO_LARGE",
+                `Download exceeded cap of ${maxBytes} bytes.`
+              );
             }
-          });
+            const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            sha512Hash.update(chunk);
+            sha1Hash.update(chunk);
+            await writeChunk(chunk);
+          }
+        } catch (readOrWriteErr) {
+          await reader.cancel().catch(() => {});
+          throw readOrWriteErr;
         }
       }
 
       await new Promise<void>((res, rej) => {
-        outStream!.end((err?: Error | null) => (err ? rej(err) : res()));
+        if (streamError) {
+          rej(streamError);
+          return;
+        }
+        let settled = false;
+        const finish = (err?: Error | null) => {
+          if (settled) return;
+          settled = true;
+          outStream?.off("finish", onFinish);
+          outStream?.off("close", onClose);
+          if (onStreamError === finishErr) onStreamError = null;
+          if (err) rej(err);
+          else res();
+        };
+        const finishErr = (err: Error) => finish(err);
+        const onFinish = () => finish();
+        const onClose = () => finish(streamError);
+        onStreamError = finishErr;
+        outStream!.once("finish", onFinish);
+        outStream!.once("close", onClose);
+        outStream!.end((err?: Error | null) => {
+          if (err) finish(err);
+        });
       });
       outStream = null;
 
@@ -754,11 +843,24 @@ export class WebAdapter {
       return { bytesWritten, sha512, sha1 };
     } catch (err) {
       if (outStream) {
-        try {
-          outStream.destroy();
-        } catch {
-          // ignore
-        }
+        await new Promise<void>((resolveClose) => {
+          if (outStream!.closed) {
+            resolveClose();
+            return;
+          }
+          const closeFallback = setTimeout(resolveClose, 200);
+          closeFallback.unref?.();
+          outStream!.once("close", () => {
+            clearTimeout(closeFallback);
+            resolveClose();
+          });
+          try {
+            outStream!.destroy();
+          } catch {
+            clearTimeout(closeFallback);
+            resolveClose();
+          }
+        });
       }
       try {
         if (fs.existsSync(destTempPath)) fs.rmSync(destTempPath, { force: true });

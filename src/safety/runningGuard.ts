@@ -3,8 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export type PrismRunningSignal = "os_process" | "lockfile" | "lockfile_stale_or_unverified";
-export type RunningConfidence = "confirmed" | "possible" | "none";
+export type PrismRunningSignal =
+  | "os_process"
+  | "lockfile"
+  | "lockfile_stale_or_unverified"
+  | "process_probe_failed";
+export type RunningConfidence = "confirmed" | "possible" | "none" | "unknown";
 
 export interface ProcessInfo {
   pid: number;
@@ -21,7 +25,7 @@ export interface LockfileInfo {
 }
 
 export interface RunningPrismStatus {
-  running: boolean;
+  running: boolean | "unknown";
   confidence: RunningConfidence;
   signals: PrismRunningSignal[];
   prism_pids: number[];
@@ -38,12 +42,7 @@ export interface RunningGuardDeps {
 export function parseWindowsCimJson(stdout: string): ProcessInfo[] {
   const trimmed = stdout.trim();
   if (!trimmed) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return [];
-  }
+  const parsed: unknown = JSON.parse(trimmed);
   const items = Array.isArray(parsed) ? parsed : [parsed];
   const out: ProcessInfo[] = [];
   for (const item of items) {
@@ -91,13 +90,10 @@ export function parseProcCmdlineBuffer(buf: Buffer): string {
 }
 
 export function readLinuxProcProcesses(procRoot = "/proc"): ProcessInfo[] {
-  if (!fs.existsSync(procRoot)) return [];
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(procRoot, { withFileTypes: true });
-  } catch {
-    return [];
+  if (!fs.existsSync(procRoot)) {
+    throw new Error(`Linux proc filesystem not found at '${procRoot}'.`);
   }
+  const entries = fs.readdirSync(procRoot, { withFileTypes: true });
 
   const out: ProcessInfo[] = [];
   for (const entry of entries) {
@@ -136,12 +132,11 @@ export async function probeOsProcesses(platform: NodeJS.Platform = process.platf
   if (platform === "win32") {
     const script =
       "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress";
-    try {
-      const stdout = await execFileText("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
-      return parseWindowsCimJson(stdout);
-    } catch {
-      return [];
+    const stdout = await execFileText("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+    if (!stdout.trim()) {
+      throw new Error("Windows CIM process query returned empty output.");
     }
+    return parseWindowsCimJson(stdout);
   }
 
   if (platform === "linux") {
@@ -149,15 +144,14 @@ export async function probeOsProcesses(platform: NodeJS.Platform = process.platf
   }
 
   if (platform === "darwin") {
-    try {
-      const stdout = await execFileText("ps", ["-axo", "pid=,command="]);
-      return parseMacPsOutput(stdout);
-    } catch {
-      return [];
+    const stdout = await execFileText("ps", ["-axo", "pid=,command="]);
+    if (!stdout.trim()) {
+      throw new Error("macOS ps process query returned empty output.");
     }
+    return parseMacPsOutput(stdout);
   }
 
-  return [];
+  throw new Error(`OS process probing is not supported on platform '${platform}'.`);
 }
 
 function isPrismProcess(proc: ProcessInfo): boolean {
@@ -174,7 +168,11 @@ function isPrismProcess(proc: ProcessInfo): boolean {
   return exeName === "prismlauncher" || exeName === "prismlauncher.exe";
 }
 
-function inspectLockfiles(tmpDir: string, processes: readonly ProcessInfo[]): LockfileInfo[] {
+function inspectLockfiles(
+  tmpDir: string,
+  processes: readonly ProcessInfo[],
+  probeFailed = false
+): LockfileInfo[] {
   if (!fs.existsSync(tmpDir)) return [];
   let names: string[];
   try {
@@ -222,7 +220,7 @@ function inspectLockfiles(tmpDir: string, processes: readonly ProcessInfo[]): Lo
             size_bytes: st.size,
             format: "qt_qlockfile",
             pid,
-            pid_alive: pidSet.has(pid),
+            pid_alive: probeFailed ? null : pidSet.has(pid),
           });
           continue;
         }
@@ -246,12 +244,34 @@ function inspectLockfiles(tmpDir: string, processes: readonly ProcessInfo[]): Lo
 export async function checkPrismRunning(deps: RunningGuardDeps = {}): Promise<RunningPrismStatus> {
   const platform = deps.platform ?? process.platform;
   const tmpDir = deps.tmpDir ?? os.tmpdir();
-  const processes = deps.probeProcessesFn
-    ? await deps.probeProcessesFn()
-    : await probeOsProcesses(platform);
+  let processes: ProcessInfo[] = [];
+  let probeErrorMessage: string | null = null;
+  try {
+    processes = deps.probeProcessesFn
+      ? await deps.probeProcessesFn()
+      : await probeOsProcesses(platform);
+  } catch (err) {
+    probeErrorMessage = err instanceof Error ? err.message : String(err);
+  }
+
+  if (probeErrorMessage !== null) {
+    const lockfiles = inspectLockfiles(tmpDir, [], true);
+    const signals: PrismRunningSignal[] = ["process_probe_failed"];
+    if (lockfiles.length > 0) {
+      signals.push("lockfile_stale_or_unverified");
+    }
+    return {
+      running: "unknown",
+      confidence: "unknown",
+      signals,
+      prism_pids: [],
+      lockfiles,
+      note: `OS process probe failed (${probeErrorMessage}); Prism Launcher running status is unknown.`,
+    };
+  }
 
   const prismPids = processes.filter(isPrismProcess).map((p) => p.pid);
-  const lockfiles = inspectLockfiles(tmpDir, processes);
+  const lockfiles = inspectLockfiles(tmpDir, processes, false);
 
   const signals: PrismRunningSignal[] = [];
 

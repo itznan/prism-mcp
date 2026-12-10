@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import yauzl from "yauzl";
 import { parse as parseToml } from "smol-toml";
 import { assertSafeZipEntryPath, assertWithinRoots, DEFAULT_ZIP_LIMITS, ZipEntryLimits } from "../safety/pathGuard.js";
@@ -590,4 +591,94 @@ export function extractZipEntries(
       zipfile.readEntry();
     });
   });
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+export function buildZipBuffer(entries: ReadonlyArray<{ name: string; content: string | Buffer }>): Buffer {
+  if (entries.length > 0xffff) {
+    throw new PrismMcpError("ZIP_LIMIT_EXCEEDED", `Archive entry count (${entries.length}) exceeds 65,535 limit.`);
+  }
+
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const safeName = assertSafeZipEntryPath(entry.name);
+    if (!safeName || safeName.endsWith("/")) {
+      throw new PrismMcpError("UNSAFE_ARCHIVE_ENTRY", `Invalid ZIP file entry name '${entry.name}'.`);
+    }
+    const nameBuf = Buffer.from(safeName, "utf8");
+    const rawBuf = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(entry.content, "utf8");
+    if (rawBuf.length > 0xffffffff) {
+      throw new PrismMcpError("ZIP_LIMIT_EXCEEDED", `Archive entry '${safeName}' exceeds 4 GiB limit.`);
+    }
+
+    const deflated = zlib.deflateRawSync(rawBuf);
+    const useDeflate = deflated.length < rawBuf.length;
+    const payload = useDeflate ? deflated : rawBuf;
+    const method = useDeflate ? 8 : 0;
+    const crc = crc32(rawBuf);
+
+    if (offset + 30 + nameBuf.length + payload.length > 0xffffffff) {
+      throw new PrismMcpError("ZIP_LIMIT_EXCEEDED", "Archive exceeds 4 GiB standard ZIP limit.");
+    }
+
+    const lh = Buffer.alloc(30 + nameBuf.length);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4); // version needed: 2.0 (deflate)
+    lh.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    lh.writeUInt16LE(method, 8);
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(payload.length, 18);
+    lh.writeUInt32LE(rawBuf.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(lh, 30);
+    locals.push(lh, payload);
+
+    const ch = Buffer.alloc(46 + nameBuf.length);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(0x0800, 8);
+    ch.writeUInt16LE(method, 10);
+    ch.writeUInt32LE(crc, 16);
+    ch.writeUInt32LE(payload.length, 20);
+    ch.writeUInt32LE(rawBuf.length, 24);
+    ch.writeUInt16LE(nameBuf.length, 28);
+    ch.writeUInt32LE(offset, 42);
+    nameBuf.copy(ch, 46);
+    centrals.push(ch);
+
+    offset += lh.length + payload.length;
+  }
+
+  const centralDir = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...locals, centralDir, eocd]);
 }

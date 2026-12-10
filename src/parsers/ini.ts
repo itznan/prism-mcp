@@ -94,7 +94,6 @@ export function encodeIniValue(value: string): string {
     escaped.includes(";") ||
     escaped.includes("=") ||
     escaped.includes(",") ||
-    escaped.includes("#") ||
     escaped.includes('"') ||
     /^\s|\s$/.test(escaped);
 
@@ -116,7 +115,7 @@ function findUnquotedCommentIndex(line: string): number {
       inQuotes = !inQuotes;
       continue;
     }
-    if (!inQuotes && (ch === "#" || ch === ";")) {
+    if (!inQuotes && ch === ";") {
       return i;
     }
   }
@@ -159,7 +158,8 @@ export function parseIni(content: string): IniDocument {
       lines.push({ kind: "blank", raw });
       continue;
     }
-    if (trimmed.startsWith("#") || trimmed.startsWith(";")) {
+    // QSettings::IniFormat treats only ';' as a comment delimiter, not '#'
+    if (trimmed.startsWith(";")) {
       lines.push({ kind: "comment", raw });
       continue;
     }
@@ -270,6 +270,19 @@ export function setIniValue(doc: IniDocument, key: string, value: string, sectio
     doc.lines.push({ kind: "section", raw: `[${section}]`, section });
   }
   doc.lines.push(newEntry);
+}
+
+export function removeIniKeys(doc: IniDocument, keys: ReadonlySet<string>): string[] {
+  const lowerKeys = new Set(Array.from(keys, (k) => k.toLowerCase()));
+  const removed: string[] = [];
+  doc.lines = doc.lines.filter((line) => {
+    if (line.kind === "entry" && lowerKeys.has(line.key.toLowerCase())) {
+      removed.push(line.key);
+      return false;
+    }
+    return true;
+  });
+  return removed;
 }
 
 export function serializeIni(doc: IniDocument, ensureConfigVersion = false): string {

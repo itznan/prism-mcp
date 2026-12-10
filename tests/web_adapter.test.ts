@@ -1,10 +1,13 @@
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { describe, expect, it } from "vitest";
-import { FetchLike, WebAdapter } from "../src/adapters/WebAdapter.js";
+import { describe, expect, it, vi } from "vitest";
+import { FetchLike, MRPACK_ALLOWED_HOSTS, WebAdapter } from "../src/adapters/WebAdapter.js";
 import { resolveConfig } from "../src/config.js";
 import { PrismMcpError } from "../src/errors.js";
 import { createServer } from "../src/index.js";
@@ -141,7 +144,7 @@ describe("WebAdapter HTTP behavior, retries, caching, and errors", () => {
     });
 
     expect(calls).toHaveLength(1);
-    expect(calls[0].ua).toMatch(/^prism-mcp\/0\.1\.0/);
+    expect(calls[0].ua).toMatch(/^prism-mcp\/0\.2\.0/);
     const parsedUrl = new URL(calls[0].url);
     expect(parsedUrl.searchParams.get("query")).toBe("sodium");
     expect(JSON.parse(parsedUrl.searchParams.get("facets") ?? "[]")).toEqual([
@@ -467,6 +470,136 @@ describe("recorded real API response fixtures", () => {
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+});
+
+describe("downloadFileVerified stream errors & redirect validation", () => {
+  it("handles file write stream errors gracefully without crashing and cleans up temp files", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prism-dl-stream-err-"));
+    try {
+      const payload = Buffer.from("VALID_DOWNLOAD_PAYLOAD");
+      const web = new WebAdapter({
+        fetchFn: async () => new Response(payload, { status: 200 }),
+        sleepFn: async () => {},
+      });
+
+      // 1. Real WriteStream open error (destTempPath is an existing directory -> EISDIR)
+      const dirAsFile = path.join(tmp, "existing-dir");
+      fs.mkdirSync(dirAsFile);
+      await expect(
+        web.downloadFileVerified("https://cdn.modrinth.com/data/a/versions/b/mod.jar", dirAsFile)
+      ).rejects.toMatchObject({ code: "DOWNLOAD_ERROR" });
+
+      // 2. Simulated mid-write WriteStream 'error' event (e.g. ENOSPC) without unhandled emitter crash
+      const tempDest = path.join(tmp, "partial.tmp");
+      const realCreateWriteStream = fs.createWriteStream.bind(fs);
+      const spy = vi.spyOn(fs, "createWriteStream").mockImplementation((...args) => {
+        const fakeStream = new EventEmitter() as unknown as fs.WriteStream;
+        (fakeStream as unknown as { closed: boolean }).closed = false;
+        fakeStream.write = ((_chunk: unknown, _cb?: (err?: Error | null) => void) => {
+          queueMicrotask(() => {
+            fakeStream.emit("error", Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }));
+          });
+          return true;
+        }) as fs.WriteStream["write"];
+        fakeStream.end = ((cb?: () => void) => {
+          cb?.();
+          return fakeStream;
+        }) as unknown as fs.WriteStream["end"];
+        fakeStream.destroy = (() => {
+          (fakeStream as unknown as { closed: boolean }).closed = true;
+          queueMicrotask(() => fakeStream.emit("close"));
+          return fakeStream;
+        }) as unknown as fs.WriteStream["destroy"];
+        expect(args[0]).toBe(tempDest);
+        return fakeStream;
+      });
+      try {
+        await expect(
+          web.downloadFileVerified("https://cdn.modrinth.com/data/a/versions/b/mod.jar", tempDest)
+        ).rejects.toMatchObject({ code: "DOWNLOAD_ERROR" });
+      } finally {
+        spy.mockRestore();
+        void realCreateWriteStream;
+      }
+      expect(fs.existsSync(tempDest)).toBe(false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("revalidates allowedHosts and HTTPS on HTTP redirects before following", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prism-dl-redir-"));
+    try {
+      const requested: string[] = [];
+      const payload = Buffer.from("REDIRECTED_PACK_PAYLOAD");
+      const sha512 = crypto.createHash("sha512").update(payload).digest("hex");
+
+      // Disallowed redirect target must never be requested
+      const webBlockedHost = new WebAdapter({
+        fetchFn: async (input) => {
+          const u = String(input);
+          requested.push(u);
+          if (u === "https://github.com/org/pack/releases/download/v1/pack.mrpack") {
+            return new Response(null, {
+              status: 302,
+              headers: { Location: "https://evil.example.com/malware.mrpack" },
+            });
+          }
+          return new Response(payload, { status: 200 });
+        },
+      });
+      await expect(
+        webBlockedHost.downloadFileVerified(
+          "https://github.com/org/pack/releases/download/v1/pack.mrpack",
+          path.join(tmp, "blocked.tmp"),
+          { allowedHosts: MRPACK_ALLOWED_HOSTS }
+        )
+      ).rejects.toMatchObject({ code: "UNSAFE_DOWNLOAD_HOST" });
+      expect(requested).toEqual(["https://github.com/org/pack/releases/download/v1/pack.mrpack"]);
+
+      // HTTP downgrade redirect must be blocked
+      const webHttpDowngrade = new WebAdapter({
+        fetchFn: async () =>
+          new Response(null, {
+            status: 301,
+            headers: { Location: "http://cdn.modrinth.com/data/a/b.jar" },
+          }),
+      });
+      await expect(
+        webHttpDowngrade.downloadFileVerified(
+          "https://cdn.modrinth.com/data/a/a.jar",
+          path.join(tmp, "downgrade.tmp")
+        )
+      ).rejects.toMatchObject({ code: "UNSAFE_DOWNLOAD_URL" });
+
+      // Allowed redirect target (github.com -> raw.githubusercontent.com) succeeds with hash verification
+      const allowedDest = path.join(tmp, "ok.tmp");
+      const webAllowedRedir = new WebAdapter({
+        fetchFn: async (input) => {
+          const u = String(input);
+          if (u === "https://github.com/org/pack/releases/download/v1/pack.mrpack") {
+            return new Response(null, {
+              status: 302,
+              headers: { Location: "https://raw.githubusercontent.com/org/pack/main/pack.mrpack" },
+            });
+          }
+          if (u === "https://raw.githubusercontent.com/org/pack/main/pack.mrpack") {
+            return new Response(payload, { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const res = await webAllowedRedir.downloadFileVerified(
+        "https://github.com/org/pack/releases/download/v1/pack.mrpack",
+        allowedDest,
+        { expectedSha512: sha512, allowedHosts: MRPACK_ALLOWED_HOSTS }
+      );
+      expect(res.sha512).toBe(sha512);
+      expect(fs.readFileSync(allowedDest)).toEqual(payload);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

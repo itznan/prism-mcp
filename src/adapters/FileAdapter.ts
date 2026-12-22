@@ -25,42 +25,57 @@ import {
 } from "../parsers/packwiz.js";
 import { assertWithinRoots } from "../safety/pathGuard.js";
 import { redactConfigEntries, redactLogText } from "../safety/secretGuard.js";
-
-export interface TrashedInstanceEntry {
-  trash_id: string;
-  trash_path: string;
-  original_id: string;
-  name: string;
-  uuid: string | null;
-  mc_version: string | null;
-  loader: KnownModLoader;
-  loader_version: string | null;
-  deleted_at: string;
-  deleted_ms: number;
-}
-
-export interface InstanceDirEntry {
-  dir: string;
-  rootType: "primary" | "extra_dir";
-}
-
-export interface InstanceSummary {
-  id: string;
-  uuid: string | null;
-  name: string;
-  mc_version: string | null;
-  loader: KnownModLoader;
-  loader_version: string | null;
-  group: string | null;
-  managed_pack: boolean;
-  last_launch_ms: number | null;
-  total_played_sec: number;
-  root_type: "primary" | "extra_dir";
-  readonly: boolean;
-}
-
-export type ModFolderKind = "mods" | "coremods" | "nilmods" | "resourcepacks" | "shaderpacks" | "datapacks" | "texturepacks";
-export type DownloadableFolderKind = "mods" | "resourcepacks" | "shaderpacks" | "datapacks";
+import {
+  allocateTrashDir as allocateTrashDirImpl,
+  deleteInstance as deleteInstanceImpl,
+  listTrashedInstances as listTrashedInstancesImpl,
+  movePathSafely as movePathSafelyImpl,
+  renameIntoTrash as renameIntoTrashImpl,
+  restoreInstance as restoreInstanceImpl,
+  TrashContext,
+} from "./file/trash.js";
+import type {
+  DiscoveredInstance,
+  DownloadableFolderKind,
+  InstanceDetail,
+  InstanceDirEntry,
+  InstanceGroupEntry,
+  InstanceSummary,
+  JavaInstallRecord,
+  JavaInstallsSummary,
+  LogCategory,
+  LogFileEntry,
+  ModConfigFileEntry,
+  ModEntry,
+  ModFolderKind,
+  PackwizEntryRecord,
+  ResourcePackEntry,
+  ShaderPackEntry,
+  TailLogResult,
+  TrashedInstanceEntry,
+  WorldEntry,
+} from "./file/types.js";
+export type {
+  DiscoveredInstance,
+  DownloadableFolderKind,
+  InstanceDetail,
+  InstanceDirEntry,
+  InstanceGroupEntry,
+  InstanceSummary,
+  JavaInstallRecord,
+  JavaInstallsSummary,
+  LogCategory,
+  LogFileEntry,
+  ModConfigFileEntry,
+  ModEntry,
+  ModFolderKind,
+  PackwizEntryRecord,
+  ResourcePackEntry,
+  ShaderPackEntry,
+  TailLogResult,
+  TrashedInstanceEntry,
+  WorldEntry,
+} from "./file/types.js";
 
 const MAX_CONFIG_READ_BYTES = 1024 * 1024;
 const ALLOWED_MOD_CONFIG_EXTENSIONS = new Set([
@@ -72,162 +87,6 @@ const ALLOWED_MOD_CONFIG_EXTENSIONS = new Set([
   ".yaml",
   ".yml",
 ]);
-
-export interface ModConfigFileEntry {
-  relative_path: string;
-  extension: string;
-  size_bytes: number;
-  modified_ms: number;
-}
-
-export interface InstanceGroupEntry {
-  name: string;
-  hidden: boolean;
-  icon: string;
-  instances: string[];
-  instance_count: number;
-}
-
-export interface DiscoveredInstance {
-  summary: InstanceSummary;
-  instanceRoot: string;
-  gameRoot: string;
-  configMap: Record<string, string>;
-  components: MmcComponent[];
-  managedPackInfo?: {
-    type: string;
-    id: string;
-    name: string;
-    version_id: string;
-    version_name: string;
-  };
-}
-
-export interface InstanceDetail extends InstanceSummary {
-  instance_root: string;
-  game_root: string;
-  config: Record<string, string>;
-  components: Array<{
-    uid: string;
-    version: string | null;
-    disabled: boolean;
-    cached_name: string | null;
-  }>;
-  counts: {
-    mods: number;
-    enabled_mods: number;
-    resourcepacks: number;
-    shaderpacks: number;
-    worlds: number;
-  };
-  managed_pack_info?: {
-    type: string;
-    id: string;
-    name: string;
-    version_id: string;
-    version_name: string;
-  };
-}
-
-export interface ModEntry {
-  filename: string;
-  base_name: string;
-  enabled: boolean;
-  type: "zip" | "litemod" | "singlefile";
-  size_bytes: number;
-  mod_id?: string;
-  name?: string;
-  version?: string;
-  loader?: string;
-  platform?: "modrinth" | "curseforge";
-  project_id?: string;
-  version_id?: string;
-  lock_update?: boolean;
-}
-
-export interface ResourcePackEntry {
-  filename: string;
-  name: string;
-  enabled: boolean;
-  is_dir: boolean;
-  size_bytes: number;
-  pack_format?: number;
-  description?: string;
-  platform?: "modrinth" | "curseforge";
-  project_id?: string;
-  version_id?: string;
-  lock_update?: boolean;
-}
-
-export interface ShaderPackEntry {
-  filename: string;
-  name: string;
-  enabled: boolean;
-  is_dir: boolean;
-  size_bytes: number;
-  platform?: "modrinth" | "curseforge";
-  project_id?: string;
-  version_id?: string;
-  lock_update?: boolean;
-}
-
-export interface JavaInstallRecord {
-  path: string;
-  source: "global_default" | "pinned_java" | "instance_override" | "managed_runtime";
-  instance_id?: string;
-  java_major?: string;
-  version?: string;
-  implementor?: string;
-  arch?: string;
-  exists?: boolean;
-}
-
-export interface JavaInstallsSummary {
-  configured_java_path: string | null;
-  pinned_javas: Record<string, string>;
-  installs: JavaInstallRecord[];
-}
-
-export interface PackwizEntryRecord {
-  metadataPath: string;
-  metadataFilename: string;
-  slug: string;
-  meta: PackwizIndexMeta;
-  installedFilename: string | null;
-  enabled: boolean;
-}
-
-export interface WorldEntry {
-  folder_name: string;
-  level_name: string;
-  game_type: WorldGameType;
-  seed: string | null;
-  last_played_ms: number | null;
-  has_icon: boolean;
-}
-
-export type LogCategory = "latest" | "crash_report" | "launcher";
-
-export interface LogFileEntry {
-  relative_path: string;
-  category: LogCategory;
-  size_bytes: number;
-  modified_ms: number;
-  compressed: boolean;
-}
-
-export interface TailLogResult {
-  instance_id: string;
-  log_type: LogCategory;
-  file: string;
-  lines_requested: number;
-  lines_returned: number;
-  bytes_returned: number;
-  total_file_bytes: number;
-  truncated: boolean;
-  redactions_applied: number;
-  content: string;
-}
 
 const MAX_TAIL_READ_WINDOW = 1024 * 1024; // 1 MiB read window for plain-text logs
 const MAX_GZ_FILE_BYTES = 16 * 1024 * 1024;
@@ -1474,51 +1333,33 @@ export class FileAdapter {
     }
   }
 
+  private getTrashContext(): TrashContext {
+    return {
+      dataDir: this.config.dataDir,
+      assertReadPath: (p) => this.assertReadPath(p),
+      assertWritePath: (p) => this.assertWritePath(p),
+      assertSafeSingleSegment: (n, l) => this.assertSafeSingleSegment(n, l),
+      writeFileAtomic: (p, c) => this.writeFileAtomic(p, c),
+      resolveInstance: (id) => this.resolveInstance(id),
+      assertInstanceWritable: (inst) => this.assertInstanceWritable(inst),
+      getInstanceDetail: (id) => this.getInstanceDetail(id),
+      readInstanceMetadataDir: (dir) => this.readInstanceMetadataDir(dir),
+      deriveSafeInstanceId: (name) => this.deriveSafeInstanceId(name),
+      checkInstanceIdCollision: (id) => this.checkInstanceIdCollision(id),
+      getPrimaryInstanceDir: () => this.getPrimaryInstanceDir(),
+    };
+  }
+
   private movePathSafely(sourcePath: string, destPath: string, actionLabel: string): void {
-    this.assertWritePath(sourcePath);
-    this.assertWritePath(destPath);
-    fs.mkdirSync(path.dirname(destPath), { recursive: true });
-    try {
-      fs.renameSync(sourcePath, destPath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "EXDEV") {
-        throw new PrismMcpError(
-          "CROSS_FILESYSTEM_TRASH",
-          `Cannot ${actionLabel} '${sourcePath}' -> '${destPath}' across filesystems (EXDEV).`,
-          "Keep InstanceDir on the same filesystem as PRISM_DATA_DIR."
-        );
-      }
-      if (code === "EBUSY" || code === "EPERM" || code === "EACCES") {
-        throw new PrismMcpError(
-          "FILE_LOCKED",
-          `Failed to ${actionLabel} '${sourcePath}' (${code}): file or folder may be locked by a running game or Prism process.`,
-          "Close Minecraft / Prism Launcher and retry."
-        );
-      }
-      throw new PrismMcpError(
-        "FILESYSTEM_ERROR",
-        `Failed to ${actionLabel} '${sourcePath}' -> '${destPath}': ${err instanceof Error ? err.message : String(err)}`
-      );
-    }
+    movePathSafelyImpl(this.getTrashContext(), sourcePath, destPath, actionLabel);
   }
 
   private renameIntoTrash(sourcePath: string, trashDestPath: string): void {
-    this.movePathSafely(sourcePath, trashDestPath, "move to trash");
+    renameIntoTrashImpl(this.getTrashContext(), sourcePath, trashDestPath);
   }
 
   private allocateTrashDir(labelName: string): string {
-    const safeLabel = labelName.replace(/[<>:"/\\|?*\r\n\0]/g, "_").slice(0, 64) || "item";
-    const ts = new Date().toISOString().replace(/[:.]/g, "-");
-    const trashRoot = path.join(this.config.dataDir, ".prism-mcp-trash");
-    this.assertWritePath(trashRoot);
-
-    let candidate = path.join(trashRoot, `${ts}-${safeLabel}`);
-    let idx = 1;
-    while (fs.existsSync(candidate)) {
-      candidate = path.join(trashRoot, `${ts}-${safeLabel}-${idx++}`);
-    }
-    return this.assertWritePath(candidate);
+    return allocateTrashDirImpl(this.getTrashContext(), labelName);
   }
 
   toggleMod(
@@ -2186,239 +2027,20 @@ export class FileAdapter {
       permanent?: boolean;
       confirmName?: string;
     } = {}
-  ): {
-    dry_run: boolean;
-    deleted: boolean;
-    permanent: boolean;
-    instance_id: string;
-    instance_root: string;
-    trash_path?: string;
-    mod_count: number;
-    world_count: number;
-  } {
-    const dryRun = options.dryRun ?? true;
-    const permanent = options.permanent ?? false;
-
-    const inst = this.resolveInstance(instanceId);
-    this.assertInstanceWritable(inst);
-    const detail = this.getInstanceDetail(inst.summary.id);
-
-    if (permanent) {
-      if (dryRun !== false) {
-        throw new PrismMcpError(
-          "CONFIRMATION_REQUIRED",
-          "permanent=true requires dry_run=false and confirm_name matching the instance id or name."
-        );
-      }
-      if (options.confirmName !== inst.summary.id && options.confirmName !== inst.summary.name) {
-        throw new PrismMcpError(
-          "CONFIRMATION_MISMATCH",
-          `Permanent delete aborted: confirm_name must match instance id '${inst.summary.id}' or name '${inst.summary.name}'.`
-        );
-      }
-    }
-
-    if (dryRun) {
-      const plannedTrashPath = path.join(
-        this.config.dataDir,
-        ".prism-mcp-trash",
-        `<ISO-timestamp>-${inst.summary.id}`
-      );
-      return {
-        dry_run: true,
-        deleted: false,
-        permanent: false,
-        instance_id: inst.summary.id,
-        instance_root: inst.instanceRoot,
-        trash_path: plannedTrashPath,
-        mod_count: detail.counts.mods,
-        world_count: detail.counts.worlds,
-      };
-    }
-
-    if (permanent) {
-      this.assertWritePath(inst.instanceRoot);
-      fs.rmSync(inst.instanceRoot, { recursive: true, force: false });
-      return {
-        dry_run: false,
-        deleted: true,
-        permanent: true,
-        instance_id: inst.summary.id,
-        instance_root: inst.instanceRoot,
-        mod_count: detail.counts.mods,
-        world_count: detail.counts.worlds,
-      };
-    }
-
-    const trashTarget = this.allocateTrashDir(inst.summary.id);
-    this.renameIntoTrash(inst.instanceRoot, trashTarget);
-    return {
-      dry_run: false,
-      deleted: true,
-      permanent: false,
-      instance_id: inst.summary.id,
-      instance_root: inst.instanceRoot,
-      trash_path: trashTarget,
-      mod_count: detail.counts.mods,
-      world_count: detail.counts.worlds,
-    };
+  ) {
+    return deleteInstanceImpl(this.getTrashContext(), instanceId, options);
   }
 
   listTrashedInstances(): TrashedInstanceEntry[] {
-    const trashRoot = path.join(this.config.dataDir, ".prism-mcp-trash");
-    this.assertReadPath(trashRoot);
-    if (!fs.existsSync(trashRoot)) return [];
-
-    const dirEntries = fs.readdirSync(trashRoot, { withFileTypes: true });
-    const dirNameSet = new Set(dirEntries.map((d) => d.name));
-    const results: Array<TrashedInstanceEntry & { sortIdx: number }> = [];
-
-    for (const entry of dirEntries) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      const trashPath = this.assertReadPath(assertWithinRoots(path.join(trashRoot, entry.name), [trashRoot]));
-      const parsed = this.readInstanceMetadataDir(trashPath);
-      if (!parsed) continue;
-
-      const stat = fs.statSync(trashPath);
-      let deletedMs = Math.floor(stat.mtimeMs);
-      let deletedAt = new Date(deletedMs).toISOString();
-      let originalId = parsed.configMap.name || entry.name;
-      let sortIdx = 0;
-
-      const match = entry.name.match(/^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z-(.+)$/);
-      if (match) {
-        const iso = `${match[1]}T${match[2]}:${match[3]}:${match[4]}.${match[5]}Z`;
-        const ms = Date.parse(iso);
-        if (Number.isFinite(ms)) {
-          deletedMs = ms;
-          deletedAt = iso;
-        }
-        let labelPart = match[6];
-        const tsPrefix = entry.name.slice(0, entry.name.length - labelPart.length);
-        const dupMatch = labelPart.match(/^(.*)-(\d+)$/);
-        if (dupMatch && dirNameSet.has(`${tsPrefix}${dupMatch[1]}`)) {
-          labelPart = dupMatch[1];
-          sortIdx = Number(dupMatch[2]) || 0;
-        }
-        originalId = labelPart || originalId;
-      }
-
-      results.push({
-        trash_id: entry.name,
-        trash_path: trashPath,
-        original_id: originalId,
-        name: parsed.configMap.name || originalId,
-        uuid: parsed.configMap.uuid || null,
-        mc_version: parsed.versions.mcVersion,
-        loader: parsed.versions.loader,
-        loader_version: parsed.versions.loaderVersion,
-        deleted_at: deletedAt,
-        deleted_ms: deletedMs,
-        sortIdx,
-      });
-    }
-
-    results.sort((a, b) => {
-      if (b.deleted_ms !== a.deleted_ms) return b.deleted_ms - a.deleted_ms;
-      if (b.sortIdx !== a.sortIdx) return b.sortIdx - a.sortIdx;
-      return b.trash_id.localeCompare(a.trash_id);
-    });
-
-    return results.map(({ sortIdx: _idx, ...rest }) => rest);
+    return listTrashedInstancesImpl(this.getTrashContext());
   }
 
   restoreInstance(options: {
     trashId?: string;
     newName?: string;
     dryRun?: boolean;
-  } = {}): {
-    dry_run: boolean;
-    restored: boolean;
-    trash_id: string;
-    trash_path: string;
-    target_instance_id: string;
-    target_instance_root: string;
-    name: string;
-    mc_version: string | null;
-    loader: KnownModLoader;
-  } {
-    const entries = this.listTrashedInstances();
-    if (entries.length === 0) {
-      throw new PrismMcpError(
-        "TRASH_EMPTY",
-        "No trashed instances found in '.prism-mcp-trash/'.",
-        "Use delete_instance with permanent=false first, or verify PRISM_DATA_DIR."
-      );
-    }
-
-    let chosen: TrashedInstanceEntry;
-    if (options.trashId !== undefined && options.trashId.trim() !== "") {
-      const cleanTrashId = this.assertSafeSingleSegment(options.trashId.trim(), "trash_id");
-      const found = entries.find((e) => e.trash_id === cleanTrashId);
-      if (!found) {
-        throw new PrismMcpError(
-          "TRASH_ITEM_NOT_FOUND",
-          `Trashed instance '${cleanTrashId}' not found in '.prism-mcp-trash/'.`,
-          "Call list_trashed_instances to inspect available trash_id entries."
-        );
-      }
-      chosen = found;
-    } else {
-      chosen = entries[0];
-    }
-
-    const customName = options.newName?.replace(/[\r\n\0]+/g, " ").trim().slice(0, 128);
-    if (options.newName !== undefined && !customName) {
-      throw new PrismMcpError("INVALID_INSTANCE_NAME", "new_name must not be empty.");
-    }
-    const finalName = customName || chosen.name;
-    const targetId = customName
-      ? this.deriveSafeInstanceId(customName)
-      : this.deriveSafeInstanceId(chosen.original_id);
-    this.checkInstanceIdCollision(targetId);
-
-    const primaryDir = this.getPrimaryInstanceDir();
-    this.assertWritePath(primaryDir);
-    const destRoot = this.assertWritePath(path.join(primaryDir, targetId));
-    const dryRun = options.dryRun ?? true;
-
-    if (dryRun) {
-      return {
-        dry_run: true,
-        restored: false,
-        trash_id: chosen.trash_id,
-        trash_path: chosen.trash_path,
-        target_instance_id: targetId,
-        target_instance_root: destRoot,
-        name: finalName,
-        mc_version: chosen.mc_version,
-        loader: chosen.loader,
-      };
-    }
-
-    this.checkInstanceIdCollision(targetId);
-    this.movePathSafely(chosen.trash_path, destRoot, "restore");
-
-    if (customName) {
-      const cfgPath = this.assertWritePath(path.join(destRoot, "instance.cfg"));
-      if (fs.existsSync(cfgPath)) {
-        const doc = parseIni(fs.readFileSync(cfgPath, "utf8"));
-        setIniValue(doc, "name", finalName, "General");
-        this.writeFileAtomic(cfgPath, serializeIni(doc, true));
-      }
-    }
-
-    return {
-      dry_run: false,
-      restored: true,
-      trash_id: chosen.trash_id,
-      trash_path: chosen.trash_path,
-      target_instance_id: targetId,
-      target_instance_root: destRoot,
-      name: finalName,
-      mc_version: chosen.mc_version,
-      loader: chosen.loader,
-    };
+  } = {}) {
+    return restoreInstanceImpl(this.getTrashContext(), options);
   }
 
   private writeFileAtomic(filePath: string, content: string | Buffer): void {

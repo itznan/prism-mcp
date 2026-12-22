@@ -4,7 +4,7 @@ Local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server fo
 
 Because Prism Launcher exposes no local HTTP API, `prism-mcp` delegates operations across three adapters grounded directly in Prism Launcher's C++/Qt source code (see [`docs/FINDINGS.md`](./docs/FINDINGS.md), [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md), and [`docs/FEATURES.md`](./docs/FEATURES.md)):
 
-- **`FileAdapter`**: Safely reads and writes `prismlauncher.cfg`, `instgroups.json`, `instance.cfg`, `mmc-pack.json`, `notes.txt`, `mods/`, `resourcepacks/`, `shaderpacks/`, `datapacks/`, `config/`, `saves/*/level.dat`, `logs/`, `crash-reports/`, `.mrpack` exports, `.prism-mcp-trash/` restores, and `accounts.json` (strict non-secret allowlist).
+- **`FileAdapter`**: Facade backed by focused modules under `src/adapters/file/` that safely reads and writes `prismlauncher.cfg`, `instgroups.json`, `instance.cfg`, `mmc-pack.json`, `notes.txt`, `mods/`, `resourcepacks/`, `shaderpacks/`, `datapacks/`, `config/`, `saves/*/level.dat`, `logs/`, `crash-reports/`, `.mrpack` exports, `.prism-mcp-trash/` restores, and `accounts.json` (strict non-secret allowlist).
 - **`CliAdapter`**: Spawns `prismlauncher -d <dataDir> --launch <id>` detached, detects running Prism processes / Qt lockfiles, and probes live child Minecraft JVM processes via OS process inspection.
 - **`WebAdapter`**: Queries Modrinth API v2 and `meta.prismlauncher.org/v1/` with timeouts, `Retry-After` backoff, TTL caching, redirect/host allowlists, and SHA-512/SHA-1 digest verification.
 

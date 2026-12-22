@@ -144,7 +144,7 @@ describe("WebAdapter HTTP behavior, retries, caching, and errors", () => {
     });
 
     expect(calls).toHaveLength(1);
-    expect(calls[0].ua).toMatch(/^prism-mcp\/0\.3\.0/);
+    expect(calls[0].ua).toMatch(/^prism-mcp\/0\.4\.0/);
     const parsedUrl = new URL(calls[0].url);
     expect(parsedUrl.searchParams.get("query")).toBe("sodium");
     expect(JSON.parse(parsedUrl.searchParams.get("facets") ?? "[]")).toEqual([

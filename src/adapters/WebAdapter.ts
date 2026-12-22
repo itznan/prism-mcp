@@ -240,7 +240,7 @@ export class WebAdapter {
     this.maxRetries = options.maxRetries ?? 2;
     this.metaCacheTtlMs = options.metaCacheTtlMs ?? 10 * 60 * 1000;
     this.searchCacheTtlMs = options.searchCacheTtlMs ?? 2 * 60 * 1000;
-    this.userAgent = options.userAgent ?? "prism-mcp/0.3.0 (local MCP server)";
+    this.userAgent = options.userAgent ?? "prism-mcp/0.4.0 (local MCP server)";
   }
 
   clearCache(): void {

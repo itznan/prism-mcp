@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 — 2026-12-22
+
+### Refactored (no behavior changes)
+- Split `src/adapters/FileAdapter.ts` (3,729 lines → 777-line facade) into focused one-way modules under `src/adapters/file/`:
+  - `types.ts`, `trash.ts`
+  - `worlds.ts`, `logs.ts`, `java.ts`
+  - `export.ts`
+  - `packwiz.ts`, `modConfigs.ts`, `mods.ts`
+  - `instanceDiscovery.ts`, `instanceGroups.ts`, `instanceLifecycle.ts`
+- Kept all `FileAdapter` public methods, exported types, path/secret guards, running-instance checks, and copy/rename/create rollback behavior unchanged.
+
 ## 0.3.0 — 2026-12-22
 
 ### Breaking / Behavior Changes

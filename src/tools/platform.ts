@@ -200,6 +200,184 @@ function resolveModrinthFilterLoader(
   return undefined;
 }
 
+export async function checkModUpdatesForInstance(
+  fileAdapter: FileAdapter,
+  webAdapter: WebAdapter,
+  opts: {
+    instanceId: string;
+    folder: DownloadableFolderKind;
+    world?: string;
+    filename?: string;
+    includeLocked?: boolean;
+    releaseTypes?: ReadonlyArray<"release" | "beta" | "alpha">;
+    maxChecked?: number;
+  }
+) {
+  const inst = fileAdapter.resolveInstance(opts.instanceId);
+  const { destDir, folderLabel } = resolvePlatformTargetDir(fileAdapter, inst.summary.id, opts.folder, opts.world);
+  let entries = fileAdapter.listPackwizEntries(destDir, opts.folder);
+
+  if (opts.filename) {
+    const needle = opts.filename.trim();
+    entries = entries.filter(
+      (e) => e.installedFilename === needle || e.meta.filename === needle || e.slug === needle
+    );
+    if (entries.length === 0) {
+      throw new PrismMcpError(
+        "MOD_METADATA_NOT_FOUND",
+        `No Packwiz .pw.toml metadata matching '${opts.filename}' found in '${folderLabel}'.`,
+        "Call list_mods / list_resourcepacks / list_shaderpacks / list_datapacks to see tracked filenames."
+      );
+    }
+  }
+
+  const filterLoader = resolveModrinthFilterLoader(opts.folder, inst.summary.loader);
+  const releaseSet = opts.releaseTypes && opts.releaseTypes.length > 0 ? new Set(opts.releaseTypes) : null;
+  const includeLocked = opts.includeLocked === true;
+  const maxChecked = opts.maxChecked ?? Infinity;
+
+  const items: Array<Record<string, unknown>> = [];
+  let updatesAvailableCount = 0;
+  let lockedCount = 0;
+  let checkedCount = 0;
+  let skippedCapCount = 0;
+
+  const BATCH_SIZE = 4;
+  const toProcess = entries;
+  const pendingCheck: Array<typeof entries[number]> = [];
+
+  for (const entry of toProcess) {
+    const locked = entry.meta.lockUpdate === true;
+    if (locked) lockedCount++;
+
+    if (entry.meta.provider !== "modrinth" || !entry.meta.projectId) {
+      items.push({
+        slug: entry.slug,
+        name: entry.meta.name ?? entry.slug,
+        filename: entry.installedFilename ?? entry.meta.filename ?? null,
+        provider: entry.meta.provider ?? "unknown",
+        locked,
+        status: "skipped_non_modrinth",
+        update_available: false,
+      });
+      continue;
+    }
+
+    if (locked && !includeLocked) {
+      items.push({
+        slug: entry.slug,
+        name: entry.meta.name ?? entry.slug,
+        project_id: entry.meta.projectId,
+        filename: entry.installedFilename ?? entry.meta.filename ?? null,
+        current_version_id: entry.meta.versionId ?? null,
+        current_version_number: entry.meta.versionNumber ?? null,
+        provider: "modrinth",
+        locked: true,
+        status: "locked",
+        update_available: false,
+      });
+      continue;
+    }
+
+    if (pendingCheck.length >= maxChecked) {
+      skippedCapCount++;
+      continue;
+    }
+
+    pendingCheck.push(entry);
+  }
+
+  for (let i = 0; i < pendingCheck.length; i += BATCH_SIZE) {
+    const batch = pendingCheck.slice(i, i + BATCH_SIZE);
+    const batchResults = await Promise.all(
+      batch.map(async (entry): Promise<Record<string, unknown>> => {
+        const locked = entry.meta.lockUpdate === true;
+        checkedCount++;
+        try {
+          const versions = await webAdapter.getModrinthProjectVersions(entry.meta.projectId!, {
+            mcVersion: inst.summary.mc_version ?? undefined,
+            loader: filterLoader,
+          });
+          const filtered = releaseSet
+            ? versions.filter((v) => releaseSet.has(normalizePackwizReleaseType(v.version_type)))
+            : versions;
+
+          if (filtered.length === 0) {
+            return {
+              slug: entry.slug,
+              name: entry.meta.name ?? entry.slug,
+              project_id: entry.meta.projectId,
+              filename: entry.installedFilename ?? entry.meta.filename ?? null,
+              current_version_id: entry.meta.versionId ?? null,
+              current_version_number: entry.meta.versionNumber ?? null,
+              provider: "modrinth",
+              locked,
+              status: "no_compatible_version",
+              update_available: false,
+            };
+          }
+
+          const latest = filtered[0];
+          const primaryFile = webAdapter.pickPrimaryVersionFile(latest);
+          const missingOnDisk = entry.installedFilename === null;
+          const upToDate = !missingOnDisk && isSameModrinthVersion(entry.meta, latest, primaryFile);
+          const updateAvailable = !upToDate;
+          if (updateAvailable) updatesAvailableCount++;
+
+          return {
+            slug: entry.slug,
+            name: entry.meta.name ?? entry.slug,
+            project_id: entry.meta.projectId,
+            filename: entry.installedFilename ?? entry.meta.filename ?? null,
+            enabled: entry.enabled,
+            installed_on_disk: !missingOnDisk,
+            current_version_id: entry.meta.versionId ?? null,
+            current_version_number: entry.meta.versionNumber ?? null,
+            latest_version_id: latest.id,
+            latest_version_number: latest.version_number,
+            latest_release_type: normalizePackwizReleaseType(latest.version_type),
+            latest_filename: primaryFile.filename,
+            provider: "modrinth",
+            locked,
+            status: missingOnDisk
+              ? "not_installed"
+              : updateAvailable
+                ? "update_available"
+                : "up_to_date",
+            update_available: updateAvailable,
+          };
+        } catch (err) {
+          return {
+            slug: entry.slug,
+            name: entry.meta.name ?? entry.slug,
+            project_id: entry.meta.projectId,
+            filename: entry.installedFilename ?? entry.meta.filename ?? null,
+            provider: "modrinth",
+            locked,
+            status: "check_failed",
+            error: err instanceof Error ? err.message : String(err),
+            update_available: false,
+          };
+        }
+      })
+    );
+    items.push(...batchResults);
+  }
+
+  return {
+    instance_id: inst.summary.id,
+    folder: folderLabel,
+    mc_version: inst.summary.mc_version,
+    loader: inst.summary.loader,
+    total_indexed: entries.length,
+    total_checked: checkedCount,
+    updates_available_count: updatesAvailableCount,
+    locked_count: lockedCount,
+    skipped_cap_count: skippedCapCount,
+    items,
+  };
+}
+
 function resolvePlatformTargetDir(
   fileAdapter: FileAdapter,
   instanceId: string,
@@ -1201,150 +1379,16 @@ export function registerPlatformTools(
     },
     (args) =>
       runTool(args, async (a) => {
-        const inst = fileAdapter.resolveInstance(a.instance_id);
-        const { destDir, folderLabel } = resolvePlatformTargetDir(fileAdapter, inst.summary.id, a.folder, a.world);
-        let entries = fileAdapter.listPackwizEntries(destDir, a.folder);
-
-        if (a.filename) {
-          const needle = a.filename.trim();
-          entries = entries.filter(
-            (e) => e.installedFilename === needle || e.meta.filename === needle || e.slug === needle
-          );
-          if (entries.length === 0) {
-            throw new PrismMcpError(
-              "MOD_METADATA_NOT_FOUND",
-              `No Packwiz .pw.toml metadata matching '${a.filename}' found in '${folderLabel}'.`,
-              "Call list_mods / list_resourcepacks / list_shaderpacks / list_datapacks to see tracked filenames."
-            );
-          }
-        }
-
-        const filterLoader = resolveModrinthFilterLoader(a.folder, inst.summary.loader);
-        const releaseSet = a.release_types && a.release_types.length > 0 ? new Set(a.release_types) : null;
-
-        const items: Array<Record<string, unknown>> = [];
-        let updatesAvailableCount = 0;
-        let lockedCount = 0;
-        let checkedCount = 0;
-
-        const BATCH_SIZE = 4;
-        for (let i = 0; i < entries.length; i += BATCH_SIZE) {
-          const batch = entries.slice(i, i + BATCH_SIZE);
-          const batchResults = await Promise.all(
-            batch.map(async (entry): Promise<Record<string, unknown>> => {
-              const locked = entry.meta.lockUpdate === true;
-              if (locked) lockedCount++;
-
-              if (entry.meta.provider !== "modrinth" || !entry.meta.projectId) {
-                return {
-                  slug: entry.slug,
-                  name: entry.meta.name ?? entry.slug,
-                  filename: entry.installedFilename ?? entry.meta.filename ?? null,
-                  provider: entry.meta.provider ?? "unknown",
-                  locked,
-                  status: "skipped_non_modrinth",
-                  update_available: false,
-                };
-              }
-
-              if (locked && !a.include_locked) {
-                return {
-                  slug: entry.slug,
-                  name: entry.meta.name ?? entry.slug,
-                  project_id: entry.meta.projectId,
-                  filename: entry.installedFilename ?? entry.meta.filename ?? null,
-                  current_version_id: entry.meta.versionId ?? null,
-                  current_version_number: entry.meta.versionNumber ?? null,
-                  provider: "modrinth",
-                  locked: true,
-                  status: "locked",
-                  update_available: false,
-                };
-              }
-
-              checkedCount++;
-              try {
-                const versions = await webAdapter.getModrinthProjectVersions(entry.meta.projectId, {
-                  mcVersion: inst.summary.mc_version ?? undefined,
-                  loader: filterLoader,
-                });
-                const filtered = releaseSet
-                  ? versions.filter((v) => releaseSet.has(normalizePackwizReleaseType(v.version_type)))
-                  : versions;
-
-                if (filtered.length === 0) {
-                  return {
-                    slug: entry.slug,
-                    name: entry.meta.name ?? entry.slug,
-                    project_id: entry.meta.projectId,
-                    filename: entry.installedFilename ?? entry.meta.filename ?? null,
-                    current_version_id: entry.meta.versionId ?? null,
-                    current_version_number: entry.meta.versionNumber ?? null,
-                    provider: "modrinth",
-                    locked,
-                    status: "no_compatible_version",
-                    update_available: false,
-                  };
-                }
-
-                const latest = filtered[0];
-                const primaryFile = webAdapter.pickPrimaryVersionFile(latest);
-                const missingOnDisk = entry.installedFilename === null;
-                const upToDate = !missingOnDisk && isSameModrinthVersion(entry.meta, latest, primaryFile);
-                const updateAvailable = !upToDate;
-                if (updateAvailable) updatesAvailableCount++;
-
-                return {
-                  slug: entry.slug,
-                  name: entry.meta.name ?? entry.slug,
-                  project_id: entry.meta.projectId,
-                  filename: entry.installedFilename ?? entry.meta.filename ?? null,
-                  enabled: entry.enabled,
-                  installed_on_disk: !missingOnDisk,
-                  current_version_id: entry.meta.versionId ?? null,
-                  current_version_number: entry.meta.versionNumber ?? null,
-                  latest_version_id: latest.id,
-                  latest_version_number: latest.version_number,
-                  latest_release_type: normalizePackwizReleaseType(latest.version_type),
-                  latest_filename: primaryFile.filename,
-                  provider: "modrinth",
-                  locked,
-                  status: missingOnDisk
-                    ? "not_installed"
-                    : updateAvailable
-                      ? "update_available"
-                      : "up_to_date",
-                  update_available: updateAvailable,
-                };
-              } catch (err) {
-                return {
-                  slug: entry.slug,
-                  name: entry.meta.name ?? entry.slug,
-                  project_id: entry.meta.projectId,
-                  filename: entry.installedFilename ?? entry.meta.filename ?? null,
-                  provider: "modrinth",
-                  locked,
-                  status: "check_failed",
-                  error: err instanceof Error ? err.message : String(err),
-                  update_available: false,
-                };
-              }
-            })
-          );
-          items.push(...batchResults);
-        }
-
-        return {
-          instance_id: inst.summary.id,
-          folder: folderLabel,
-          mc_version: inst.summary.mc_version,
-          loader: inst.summary.loader,
-          total_indexed: entries.length,
-          total_checked: checkedCount,
-          updates_available_count: updatesAvailableCount,
-          locked_count: lockedCount,
-          items,
-        };
+        const res = await checkModUpdatesForInstance(fileAdapter, webAdapter, {
+          instanceId: a.instance_id,
+          folder: a.folder,
+          world: a.world,
+          filename: a.filename,
+          includeLocked: a.include_locked,
+          releaseTypes: a.release_types,
+        });
+        const { skipped_cap_count: _ignored, ...toolPayload } = res;
+        return toolPayload;
       })
   );
 

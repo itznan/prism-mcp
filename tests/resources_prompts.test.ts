@@ -162,7 +162,7 @@ describe("MCP Resources & Prompts (Step 8)", () => {
         "utf8"
       );
 
-      // Seed sodium Packwiz metadata into fabric-1.21.4/mods/.index/sodium.pw.toml
+      // Seed sodium (unlocked) and iris (locked) Packwiz metadata into fabric-1.21.4/mods/.index/
       const indexDir = path.join(instMc, "mods", ".index");
       fs.mkdirSync(indexDir, { recursive: true });
       fs.writeFileSync(
@@ -178,6 +178,22 @@ describe("MCP Resources & Prompts (Step 8)", () => {
         ].join("\n"),
         "utf8"
       );
+      fs.writeFileSync(
+        path.join(indexDir, "iris.pw.toml"),
+        [
+          'filename = "iris-1.8.0.jar"',
+          'name = "Iris"',
+          'side = "client"',
+          "x-prismlauncher-lock-update = true",
+          "",
+          "[update.modrinth]",
+          'mod-id = "YL57xq9U"',
+          'version = "IRISOLD1"',
+        ].join("\n"),
+        "utf8"
+      );
+
+      let lockedModQueried = false;
 
       const fakeFetch: FetchLike = async (input) => {
         const url = String(input);
@@ -197,6 +213,10 @@ describe("MCP Resources & Prompts (Step 8)", () => {
           );
           inter.versions.push({ version: "1.21.4", type: "release", recommended: true, releaseTime: "2024-12-03" });
           return new Response(JSON.stringify(inter), { status: 200 });
+        }
+        if (url.includes("/v2/project/YL57xq9U/version")) {
+          lockedModQueried = true;
+          return new Response("[]", { status: 200 });
         }
         if (url.includes("/v2/project/AANobbMI/version")) {
           return new Response(
@@ -276,15 +296,21 @@ describe("MCP Resources & Prompts (Step 8)", () => {
           })
         ).rejects.toThrow(/INVALID_MC_VERSION/);
 
-        // update-mods-check
+        // update-mods-check: unlocked mod checked & update available, locked mod skipped & never queried
         const upd = await client.getPrompt({
           name: "update-mods-check",
           arguments: { instance_id: "fabric-1.21.4" },
         });
         const updText = (upd.messages[0].content as { text: string }).text;
+        expect(lockedModQueried).toBe(false);
+        expect(updText).toContain("## Modrinth-Tracked Mods Checked (1/2)");
         expect(updText).toContain("UPDATE AVAILABLE -> mc1.21.4-0.6.13-fabric [NEWVER02]");
-        expect(updText).toContain("iris-1.8.0.jar.disabled");
+        expect(updText).toContain("## Locked Mods Skipped (1)");
+        expect(updText).toContain("SKIPPED (locked via x-prismlauncher-lock-update)");
         expect(updText).toContain("dry_run=true");
+        expect(updText).toContain("set_mod_update_lock");
+        const checkedSection = updText.split("## Locked Mods Skipped")[0] ?? "";
+        expect(checkedSection).not.toContain("YL57xq9U");
       } finally {
         await close();
       }

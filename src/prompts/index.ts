@@ -4,7 +4,7 @@ import { z } from "zod";
 import { FileAdapter } from "../adapters/FileAdapter.js";
 import { WebAdapter } from "../adapters/WebAdapter.js";
 import { PrismMcpError } from "../errors.js";
-import { resolveMetaComponents } from "../tools/platform.js";
+import { checkModUpdatesForInstance, resolveMetaComponents } from "../tools/platform.js";
 
 const MAX_PROMPT_MODS = 150;
 const MAX_MODRINTH_UPDATE_CHECKS = 20;
@@ -220,46 +220,70 @@ export function registerPrompts(
       try {
         const detail = fileAdapter.getInstanceDetail(instance_id);
         const mods = await fileAdapter.listMods(detail.id, "mods");
-        const filterLoader = detail.loader !== "none" ? detail.loader : undefined;
+        const checkResult = await checkModUpdatesForInstance(fileAdapter, webAdapter, {
+          instanceId: detail.id,
+          folder: "mods",
+          includeLocked: false,
+          maxChecked: MAX_MODRINTH_UPDATE_CHECKS,
+        });
 
-        const tracked = mods.filter((m) => m.platform === "modrinth" && Boolean(m.project_id));
-        const untracked = mods.filter((m) => !(m.platform === "modrinth" && Boolean(m.project_id)));
+        const trackedFilenames = new Set(
+          checkResult.items
+            .filter((item) => item.provider === "modrinth" && typeof item.filename === "string")
+            .map((item) => item.filename as string)
+        );
+        const trackedSlugs = new Set(
+          checkResult.items
+            .filter((item) => item.provider === "modrinth" && typeof item.project_id === "string")
+            .map((item) => item.project_id as string)
+        );
 
-        const trackedChecked = tracked.slice(0, MAX_MODRINTH_UPDATE_CHECKS);
+        const lockedRows: string[] = [];
         const updateRows: string[] = [];
+        let modrinthTotal = 0;
 
-        for (const mod of trackedChecked) {
-          const projectId = mod.project_id!;
-          try {
-            const candidates = await webAdapter.getModrinthProjectVersions(projectId, {
-              mcVersion: detail.mc_version ?? undefined,
-              loader: filterLoader,
-            });
-            const latest = candidates[0];
-            if (!latest) {
-              updateRows.push(
-                `- ${mod.filename} (project=${projectId}, current=${mod.version ?? mod.version_id ?? "?"}): no compatible version found for ${detail.mc_version ?? "?"} (${detail.loader})`
-              );
-            } else if (mod.version_id === latest.id) {
-              updateRows.push(`- ${mod.filename} (project=${projectId}): UP TO DATE (${latest.version_number} [${latest.id}])`);
-            } else {
-              updateRows.push(
-                `- ${mod.filename} (project=${projectId}, current_ver=${mod.version ?? "?"}, current_id=${mod.version_id ?? "?"}): UPDATE AVAILABLE -> ${latest.version_number} [${latest.id}]`
-              );
-            }
-          } catch (err) {
+        for (const item of checkResult.items) {
+          if (item.provider !== "modrinth") continue;
+          modrinthTotal++;
+          const label = String(item.filename ?? item.name ?? item.slug);
+          const projectId = String(item.project_id ?? "?");
+          const curVer = String(item.current_version_number ?? item.current_version_id ?? "?");
+          if (item.status === "locked") {
+            lockedRows.push(
+              `- ${label} (project=${projectId}, current=${curVer}): SKIPPED (locked via x-prismlauncher-lock-update)`
+            );
+          } else if (item.status === "no_compatible_version") {
             updateRows.push(
-              `- ${mod.filename} (project=${projectId}): check failed (${err instanceof Error ? err.message : String(err)})`
+              `- ${label} (project=${projectId}, current=${curVer}): no compatible version found for ${detail.mc_version ?? "?"} (${detail.loader})`
+            );
+          } else if (item.status === "up_to_date") {
+            updateRows.push(
+              `- ${label} (project=${projectId}): UP TO DATE (${item.latest_version_number} [${item.latest_version_id}])`
+            );
+          } else if (item.status === "update_available") {
+            updateRows.push(
+              `- ${label} (project=${projectId}, current_ver=${curVer}, current_id=${item.current_version_id ?? "?"}): UPDATE AVAILABLE -> ${item.latest_version_number} [${item.latest_version_id}]`
+            );
+          } else if (item.status === "not_installed") {
+            updateRows.push(
+              `- ${label} (project=${projectId}): NOT INSTALLED ON DISK (latest=${item.latest_version_number} [${item.latest_version_id}])`
+            );
+          } else if (item.status === "check_failed") {
+            updateRows.push(
+              `- ${label} (project=${projectId}): check failed (${String(item.error ?? "unknown error")})`
             );
           }
         }
 
-        if (tracked.length > MAX_MODRINTH_UPDATE_CHECKS) {
+        if (checkResult.skipped_cap_count > 0) {
           updateRows.push(
-            `... skipped checking ${tracked.length - MAX_MODRINTH_UPDATE_CHECKS} additional Modrinth-tracked mods (cap=${MAX_MODRINTH_UPDATE_CHECKS})`
+            `... skipped checking ${checkResult.skipped_cap_count} additional Modrinth-tracked mods (cap=${MAX_MODRINTH_UPDATE_CHECKS})`
           );
         }
 
+        const untracked = mods.filter(
+          (m) => !(m.platform === "modrinth" && m.project_id && (trackedFilenames.has(m.filename) || trackedSlugs.has(m.project_id)))
+        );
         const untrackedLines = untracked
           .slice(0, 50)
           .map(
@@ -273,8 +297,13 @@ export function registerPrompts(
         const sections = [
           `Review available mod updates for Prism Launcher instance '${detail.id}' (MC ${detail.mc_version ?? "unknown"}, loader=${detail.loader}).`,
           "",
-          `## Modrinth-Tracked Mods Checked (${trackedChecked.length}/${tracked.length})`,
-          ...(updateRows.length > 0 ? updateRows : ["(No mods have .index/*.pw.toml Modrinth metadata.)"]),
+          `## Modrinth-Tracked Mods Checked (${checkResult.total_checked}/${modrinthTotal})`,
+          ...(updateRows.length > 0 ? updateRows : ["(No unlocked mods with .index/*.pw.toml Modrinth metadata were checked.)"]),
+          "",
+          `## Locked Mods Skipped (${lockedRows.length})`,
+          ...(lockedRows.length > 0
+            ? lockedRows
+            : ["(No mods are locked via x-prismlauncher-lock-update.)"]),
           "",
           `## Mods Without .pw.toml Metadata (${untracked.length})`,
           ...(untrackedLines.length > 0
@@ -282,8 +311,8 @@ export function registerPrompts(
             : ["(All mods have Modrinth metadata.)"]),
           "",
           "## Recommended Update Workflow",
-          "1. For each mod with UPDATE AVAILABLE, preview via `install_mod(instance_id=\"" + detail.id + "\", project_id=\"<project>\", version_id=\"<version_id>\", dependencies=true, dry_run=true)`.",
-          "2. Before replacing or deleting older jars, soft-delete obsolete jars via `delete_mod(..., dry_run=false)` (reversible in `.prism-mcp-trash/`) or use `replace=true` when filenames match.",
+          `1. For each unlocked mod with UPDATE AVAILABLE, preview via \`update_mod(instance_id="${detail.id}", folder="mods", dry_run=true)\` or \`install_mod(instance_id="${detail.id}", project_id="<project>", version_id="<version_id>", dependencies=true, dry_run=true)\`.`,
+          "2. Do NOT update locked mods listed under Locked Mods Skipped unless the user explicitly unlocks them first with `set_mod_update_lock`.",
           "3. For untracked jars, search by `mod_id` or `name` using `search_mods(instance_id=\"" + detail.id + "\", query=...)` before installing.",
         ];
 

@@ -14,7 +14,7 @@ import {
   serializeMmcPack,
 } from "../parsers/mmcPack.js";
 import { buildZipBuffer, inspectZipArchive, readEmbeddedModMetadata, readPackMcmeta } from "../parsers/modArchive.js";
-import { parseLevelDat, WorldGameType } from "../parsers/nbt.js";
+import { listWorlds as listWorldsImpl } from "./file/worlds.js";
 import {
   derivePackwizSlug,
   ModrinthPackwizWriteInput,
@@ -24,6 +24,8 @@ import {
   setPackwizTomlLockUpdate,
 } from "../parsers/packwiz.js";
 import { assertWithinRoots } from "../safety/pathGuard.js";
+import { listJavaInstalls as listJavaInstallsImpl } from "./file/java.js";
+import { listInstanceLogs as listInstanceLogsImpl, tailInstanceLog as tailInstanceLogImpl } from "./file/logs.js";
 import { redactConfigEntries, redactLogText } from "../safety/secretGuard.js";
 import {
   allocateTrashDir as allocateTrashDirImpl,
@@ -87,26 +89,6 @@ const ALLOWED_MOD_CONFIG_EXTENSIONS = new Set([
   ".yaml",
   ".yml",
 ]);
-
-const MAX_TAIL_READ_WINDOW = 1024 * 1024; // 1 MiB read window for plain-text logs
-const MAX_GZ_FILE_BYTES = 16 * 1024 * 1024;
-const MAX_GZ_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
-
-function isAllowedLogFilename(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower.endsWith(".log") || lower.endsWith(".log.gz") || lower.endsWith(".txt") || lower.endsWith(".txt.gz");
-}
-
-function sliceUtf8Tail(text: string, maxBytes: number): string {
-  const buf = Buffer.from(text, "utf8");
-  if (buf.length <= maxBytes) return text;
-  let start = buf.length - maxBytes;
-  // Skip UTF-8 continuation bytes so we don't split a multibyte codepoint
-  while (start < buf.length && (buf[start] & 0xc0) === 0x80) {
-    start++;
-  }
-  return buf.subarray(start).toString("utf8");
-}
 
 function parseJsonStringList(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -573,279 +555,26 @@ export class FileAdapter {
   }
 
   listWorlds(instanceId: string): WorldEntry[] {
-    const inst = this.resolveInstance(instanceId);
-    const savesDir = path.join(inst.gameRoot, "saves");
-    this.assertReadPath(savesDir);
-
-    if (!fs.existsSync(savesDir)) {
-      return [];
-    }
-
-    const worlds: WorldEntry[] = [];
-    for (const entry of fs.readdirSync(savesDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const worldDir = path.join(savesDir, entry.name);
-      const levelDatPath = path.join(worldDir, "level.dat");
-      if (!fs.existsSync(levelDatPath)) continue;
-
-      const levelStat = fs.statSync(levelDatPath);
-      const wgPath = path.join(worldDir, "data", "minecraft", "world_gen_settings.dat");
-      const wgBuf = fs.existsSync(wgPath) ? fs.readFileSync(wgPath) : undefined;
-
-      try {
-        const parsed = parseLevelDat(fs.readFileSync(levelDatPath), wgBuf);
-        worlds.push({
-          folder_name: entry.name,
-          level_name: parsed.levelName ?? entry.name,
-          game_type: parsed.gameType,
-          seed: parsed.seed,
-          last_played_ms: parsed.lastPlayedMs ?? Math.floor(levelStat.mtimeMs),
-          has_icon: fs.existsSync(path.join(worldDir, "icon.png")),
-        });
-      } catch {
-        // Fallback if level.dat exists but fails to parse
-        worlds.push({
-          folder_name: entry.name,
-          level_name: entry.name,
-          game_type: "Undefined",
-          seed: null,
-          last_played_ms: Math.floor(levelStat.mtimeMs),
-          has_icon: fs.existsSync(path.join(worldDir, "icon.png")),
-        });
-      }
-    }
-
-    worlds.sort((a, b) => (b.last_played_ms ?? 0) - (a.last_played_ms ?? 0));
-    return worlds;
+    return listWorldsImpl(
+      {
+        assertReadPath: (p) => this.assertReadPath(p),
+        resolveInstance: (id) => this.resolveInstance(id),
+      },
+      instanceId
+    );
   }
 
-  private collectLogEntries(
-    dirPath: string,
-    prefix: string,
-    category: LogCategory
-  ): LogFileEntry[] {
-    if (!fs.existsSync(dirPath)) return [];
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    } catch {
-      return [];
-    }
-
-    const out: LogFileEntry[] = [];
-    for (const e of entries) {
-      if (!e.isFile() || !isAllowedLogFilename(e.name)) continue;
-      try {
-        const st = fs.statSync(path.join(dirPath, e.name));
-        out.push({
-          relative_path: prefix ? `${prefix}/${e.name}` : e.name,
-          category,
-          size_bytes: st.size,
-          modified_ms: Math.floor(st.mtimeMs),
-          compressed: e.name.toLowerCase().endsWith(".gz"),
-        });
-      } catch {
-        // Ignore unreadable stat
-      }
-    }
-    return out;
+  private getLogsContext() {
+    return {
+      dataDir: this.config.dataDir,
+      assertReadPath: (p: string) => this.assertReadPath(p),
+      assertSafeSingleSegment: (n: string, l?: string) => this.assertSafeSingleSegment(n, l),
+      resolveInstance: (id: string) => this.resolveInstance(id),
+    };
   }
 
   listInstanceLogs(instanceId: string): LogFileEntry[] {
-    const inst = this.resolveInstance(instanceId);
-    const logsDir = path.join(inst.gameRoot, "logs");
-    const crashDir = path.join(inst.gameRoot, "crash-reports");
-    const appLogsDir = path.join(this.config.dataDir, "logs");
-    this.assertReadPath(inst.gameRoot);
-
-    const instanceLogs = this.collectLogEntries(logsDir, "logs", "latest");
-    const crashReports = this.collectLogEntries(crashDir, "crash-reports", "crash_report");
-    const launcherLogs = this.collectLogEntries(appLogsDir, "launcher", "launcher");
-
-    // Also include hs_err_pid*.log files placed directly inside gameRoot
-    const rootCrashLogs: LogFileEntry[] = [];
-    if (fs.existsSync(inst.gameRoot)) {
-      try {
-        for (const e of fs.readdirSync(inst.gameRoot, { withFileTypes: true })) {
-          if (e.isFile() && /^hs_err_pid.*\.(?:log|txt)$/i.test(e.name)) {
-            const st = fs.statSync(path.join(inst.gameRoot, e.name));
-            rootCrashLogs.push({
-              relative_path: e.name,
-              category: "crash_report",
-              size_bytes: st.size,
-              modified_ms: Math.floor(st.mtimeMs),
-              compressed: false,
-            });
-          }
-        }
-      } catch {
-        // Ignore
-      }
-    }
-
-    const all = [...instanceLogs, ...crashReports, ...rootCrashLogs, ...launcherLogs];
-    all.sort((a, b) => {
-      if (a.relative_path === "logs/latest.log") return -1;
-      if (b.relative_path === "logs/latest.log") return 1;
-      return b.modified_ms - a.modified_ms;
-    });
-    return all;
-  }
-
-  private resolveLogFilePath(
-    inst: DiscoveredInstance,
-    logType: LogCategory,
-    requestedFile?: string
-  ): { fullPath: string; displayPath: string } {
-    const logsDir = path.join(inst.gameRoot, "logs");
-    const crashDir = path.join(inst.gameRoot, "crash-reports");
-    const appLogsDir = path.join(this.config.dataDir, "logs");
-
-    if (requestedFile !== undefined && requestedFile.trim().length > 0) {
-      const cleanReq = requestedFile.trim();
-      if (path.isAbsolute(cleanReq) || /^[a-zA-Z]:/.test(cleanReq)) {
-        throw new PrismMcpError("PATH_TRAVERSAL", `Log file path '${requestedFile}' must be relative.`);
-      }
-
-      if (cleanReq.includes("\0") || cleanReq.split(/[\\/]/).includes("..")) {
-        throw new PrismMcpError("PATH_TRAVERSAL", `Log file path '${requestedFile}' must not contain '..' or null bytes.`);
-      }
-
-      if (logType === "launcher") {
-        const stripped = cleanReq.replace(/^(?:launcher|logs)[\\/]+/i, "");
-        const safeName = this.assertSafeSingleSegment(stripped, "launcher log filename");
-        const candidate = assertWithinRoots(path.resolve(appLogsDir, safeName), [appLogsDir]);
-        this.assertReadPath(candidate);
-        if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
-          throw new PrismMcpError(
-            "LOG_NOT_FOUND",
-            `Launcher log '${cleanReq}' not found.`,
-            "Call get_instance_logs with log_type='list' to see available log files."
-          );
-        }
-        return { fullPath: candidate, displayPath: `launcher/${path.basename(candidate)}` };
-      }
-
-      if (logType === "crash_report") {
-        const hasCrashPrefix = /^crash-reports[\\/]+/i.test(cleanReq);
-        const stripped = hasCrashPrefix ? cleanReq.replace(/^crash-reports[\\/]+/i, "") : cleanReq;
-        const isHsErr = !hasCrashPrefix && /^hs_err_pid[^\\/]*\.(?:log|txt)$/i.test(stripped);
-        if (!hasCrashPrefix && !isHsErr && /^hs_err_pid/i.test(stripped)) {
-          throw new PrismMcpError(
-            "PATH_TRAVERSAL",
-            `hs_err log '${requestedFile}' must be a plain filename without directory traversal.`
-          );
-        }
-        const safeName = this.assertSafeSingleSegment(stripped, "crash report filename");
-        const candidate = isHsErr
-          ? assertWithinRoots(path.resolve(inst.gameRoot, safeName), [inst.gameRoot])
-          : assertWithinRoots(path.resolve(crashDir, safeName), [crashDir]);
-        this.assertReadPath(candidate);
-        if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
-          throw new PrismMcpError(
-            "LOG_NOT_FOUND",
-            `Crash report '${cleanReq}' not found for instance '${inst.summary.id}'.`,
-            "Call get_instance_logs with log_type='list' to see available crash reports."
-          );
-        }
-        return {
-          fullPath: candidate,
-          displayPath: isHsErr ? path.basename(candidate) : `crash-reports/${path.basename(candidate)}`,
-        };
-      }
-
-      // logType === "latest": allow logs/*, crash-reports/*, or plain hs_err_pid*.log
-      const normalized = cleanReq.replace(/\\/g, "/");
-      let candidate: string;
-      let displayPath: string;
-      if (normalized.startsWith("crash-reports/")) {
-        const safeName = this.assertSafeSingleSegment(normalized.slice("crash-reports/".length), "crash report filename");
-        candidate = assertWithinRoots(path.resolve(crashDir, safeName), [crashDir]);
-        displayPath = `crash-reports/${safeName}`;
-      } else if (normalized.startsWith("logs/")) {
-        const safeName = this.assertSafeSingleSegment(normalized.slice("logs/".length), "log filename");
-        candidate = assertWithinRoots(path.resolve(logsDir, safeName), [logsDir]);
-        displayPath = `logs/${safeName}`;
-      } else if (/^hs_err_pid/i.test(normalized)) {
-        if (!/^hs_err_pid[^\\/]*\.(?:log|txt)$/i.test(cleanReq)) {
-          throw new PrismMcpError(
-            "PATH_TRAVERSAL",
-            `hs_err log '${requestedFile}' must be a plain filename without directory traversal.`
-          );
-        }
-        const safeName = this.assertSafeSingleSegment(cleanReq, "hs_err log filename");
-        candidate = assertWithinRoots(path.resolve(inst.gameRoot, safeName), [inst.gameRoot]);
-        displayPath = safeName;
-      } else {
-        const safeName = this.assertSafeSingleSegment(cleanReq, "log filename");
-        candidate = assertWithinRoots(path.resolve(logsDir, safeName), [logsDir]);
-        displayPath = `logs/${safeName}`;
-      }
-      this.assertReadPath(candidate);
-      if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
-        throw new PrismMcpError(
-          "LOG_NOT_FOUND",
-          `Log file '${cleanReq}' not found for instance '${inst.summary.id}'.`,
-          "Call get_instance_logs with log_type='list' to see available log files."
-        );
-      }
-      return { fullPath: candidate, displayPath };
-    }
-
-    // No explicit file passed -> pick primary file for requested log_type
-    if (logType === "latest") {
-      const target = assertWithinRoots(path.join(logsDir, "latest.log"), [logsDir]);
-      this.assertReadPath(target);
-      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
-        throw new PrismMcpError(
-          "LOG_NOT_FOUND",
-          `No logs/latest.log found for instance '${inst.summary.id}'.`,
-          "Call get_instance_logs with log_type='list' to check rotated .log.gz files or launcher logs."
-        );
-      }
-      return { fullPath: target, displayPath: "logs/latest.log" };
-    }
-
-    if (logType === "crash_report") {
-      const reports = [
-        ...this.collectLogEntries(crashDir, "crash-reports", "crash_report"),
-        ...this.listInstanceLogs(inst.summary.id).filter(
-          (e) => e.category === "crash_report" && !e.relative_path.startsWith("crash-reports/")
-        ),
-      ].sort((a, b) => b.modified_ms - a.modified_ms);
-
-      if (reports.length === 0) {
-        throw new PrismMcpError(
-          "LOG_NOT_FOUND",
-          `No crash reports found for instance '${inst.summary.id}'.`,
-          "Call get_instance_logs with log_type='latest' or log_type='launcher' to inspect logs."
-        );
-      }
-      const chosen = reports[0];
-      const target = chosen.relative_path.startsWith("crash-reports/")
-        ? assertWithinRoots(path.join(inst.gameRoot, chosen.relative_path), [crashDir])
-        : assertWithinRoots(path.join(inst.gameRoot, chosen.relative_path), [inst.gameRoot]);
-      this.assertReadPath(target);
-      return { fullPath: target, displayPath: chosen.relative_path };
-    }
-
-    // logType === "launcher": match PrismLauncher-0.log or prismlauncher-0.log case-insensitively
-    const launcherLogs = this.collectLogEntries(appLogsDir, "launcher", "launcher");
-    if (launcherLogs.length === 0) {
-      throw new PrismMcpError(
-        "LOG_NOT_FOUND",
-        `No launcher logs found in '${appLogsDir}'.`,
-        "Launch Prism Launcher at least once or call get_instance_logs with log_type='latest'."
-      );
-    }
-    const zeroLog =
-      launcherLogs.find((l) => /^launcher\/(?:prism)?launcher-0\.log$/i.test(l.relative_path)) ??
-      launcherLogs.sort((a, b) => b.modified_ms - a.modified_ms)[0];
-    const target = assertWithinRoots(path.join(this.config.dataDir, "logs", path.basename(zeroLog.relative_path)), [
-      appLogsDir,
-    ]);
-    this.assertReadPath(target);
-    return { fullPath: target, displayPath: zeroLog.relative_path };
+    return listInstanceLogsImpl(this.getLogsContext(), instanceId);
   }
 
   tailInstanceLog(
@@ -857,98 +586,7 @@ export class FileAdapter {
       maxBytes?: number;
     } = {}
   ): TailLogResult {
-    const inst = this.resolveInstance(instanceId);
-    const logType: LogCategory = options.logType ?? "latest";
-    const linesRequested = Math.min(Math.max(options.lines ?? 200, 1), 1000);
-    const maxBytes = Math.min(Math.max(options.maxBytes ?? 65536, 256), 131072);
-
-    const { fullPath, displayPath } = this.resolveLogFilePath(inst, logType, options.file);
-    const stat = fs.statSync(fullPath);
-    const isGzip = fullPath.toLowerCase().endsWith(".gz");
-
-    let text: string;
-    let truncated = false;
-
-    if (isGzip) {
-      if (stat.size > MAX_GZ_FILE_BYTES) {
-        throw new PrismMcpError(
-          "LOG_TOO_LARGE",
-          `Compressed log '${displayPath}' (${stat.size} bytes) exceeds 16 MiB safety cap.`
-        );
-      }
-      try {
-        const gzBuf = fs.readFileSync(fullPath);
-        const rawBuf = zlib.gunzipSync(gzBuf, { maxOutputLength: MAX_GZ_DECOMPRESSED_BYTES });
-        text = rawBuf.toString("utf8");
-      } catch (err) {
-        throw new PrismMcpError(
-          "LOG_READ_ERROR",
-          `Failed to decompress gzipped log '${displayPath}': ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    } else if (stat.size > MAX_TAIL_READ_WINDOW) {
-      const readLen = MAX_TAIL_READ_WINDOW;
-      const startPos = stat.size - readLen;
-      const buf = Buffer.allocUnsafe(readLen);
-      const fd = fs.openSync(fullPath, "r");
-      try {
-        fs.readSync(fd, buf, 0, readLen, startPos);
-      } finally {
-        fs.closeSync(fd);
-      }
-      text = buf.toString("utf8");
-      // Drop partial leading line when reading mid-file
-      const firstNewline = text.indexOf("\n");
-      if (firstNewline !== -1) {
-        text = text.slice(firstNewline + 1);
-      }
-      truncated = true;
-    } else {
-      text = fs.readFileSync(fullPath, "utf8");
-    }
-
-    const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    const splitLines = normalized.split("\n");
-    if (splitLines.length > 0 && splitLines[splitLines.length - 1] === "") {
-      splitLines.pop();
-    }
-
-    if (splitLines.length > linesRequested) {
-      truncated = true;
-    }
-    const tailLines = splitLines.slice(-linesRequested);
-
-    // Redact before applying byte cap so [REDACTED] replacements never leak raw prefixes
-    const redactedLines = tailLines.map((line) => redactLogText(line));
-    const redactionsApplied = redactedLines.reduce((sum, r) => sum + r.redactionsApplied, 0);
-    const cleanLines = redactedLines.map((r) => r.text);
-
-    while (cleanLines.length > 1 && Buffer.byteLength(cleanLines.join("\n"), "utf8") > maxBytes) {
-      cleanLines.shift();
-      truncated = true;
-    }
-
-    let finalContent = cleanLines.join("\n");
-    if (Buffer.byteLength(finalContent, "utf8") > maxBytes) {
-      finalContent = sliceUtf8Tail(finalContent, maxBytes);
-      truncated = true;
-    }
-
-    const finalLineCount =
-      finalContent.length === 0 ? 0 : finalContent.split("\n").length;
-
-    return {
-      instance_id: inst.summary.id,
-      log_type: logType,
-      file: displayPath,
-      lines_requested: linesRequested,
-      lines_returned: finalLineCount,
-      bytes_returned: Buffer.byteLength(finalContent, "utf8"),
-      total_file_bytes: stat.size,
-      truncated,
-      redactions_applied: redactionsApplied,
-      content: finalContent,
-    };
+    return tailInstanceLogImpl(this.getLogsContext(), instanceId, options);
   }
 
   private listHintForFolder(folder: ModFolderKind): string {
@@ -1147,115 +785,17 @@ export class FileAdapter {
     };
   }
 
-  private parseJavaReleaseFile(homeDir: string): { version?: string; implementor?: string; arch?: string } {
-    const candidates = [
-      path.join(homeDir, "release"),
-      path.join(homeDir, "Contents", "Home", "release"),
-    ];
-    for (const relPath of candidates) {
-      if (!fs.existsSync(relPath)) continue;
-      this.assertReadPath(relPath);
-      try {
-        const text = fs.readFileSync(relPath, "utf8");
-        const props: Record<string, string> = {};
-        for (const line of text.split(/\r?\n/)) {
-          const eq = line.indexOf("=");
-          if (eq <= 0) continue;
-          const k = line.slice(0, eq).trim();
-          const v = line.slice(eq + 1).trim().replace(/^"(.*)"$/, "$1");
-          props[k] = v;
-        }
-        return {
-          version: props.JAVA_VERSION || props.JAVA_RUNTIME_VERSION,
-          implementor: props.IMPLEMENTOR,
-          arch: props.OS_ARCH,
-        };
-      } catch {
-        // Ignore unreadable release file
-      }
-    }
-    return {};
-  }
-
   listJavaInstalls(instanceId?: string): JavaInstallsSummary {
-    const globalCfg = this.readGlobalConfig();
-    const configuredJavaPath = globalCfg.JavaPath?.trim() || null;
-
-    let pinnedJavas: Record<string, string> = {};
-    if (globalCfg.PinnedJavaPaths) {
-      try {
-        const parsed = JSON.parse(globalCfg.PinnedJavaPaths) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-            if (typeof v === "string" && v.trim()) {
-              pinnedJavas[k] = v.trim();
-            }
-          }
-        }
-      } catch {
-        // Ignore malformed PinnedJavaPaths
-      }
-    }
-
-    const installs: JavaInstallRecord[] = [];
-    if (configuredJavaPath) {
-      installs.push({ path: configuredJavaPath, source: "global_default" });
-    }
-    for (const [major, javaBin] of Object.entries(pinnedJavas)) {
-      installs.push({ path: javaBin, source: "pinned_java", java_major: major });
-    }
-
-    const instancesToCheck = instanceId ? [this.resolveInstance(instanceId)] : this.discoverInstances();
-    for (const inst of instancesToCheck) {
-      const instJava = inst.configMap.JavaPath?.trim();
-      if (instJava && (inst.configMap.OverrideJavaLocation === "true" || instanceId !== undefined)) {
-        installs.push({
-          path: instJava,
-          source: "instance_override",
-          instance_id: inst.summary.id,
-          version: inst.configMap.JavaVersion?.trim() || undefined,
-          implementor: inst.configMap.JavaVendor?.trim() || undefined,
-          arch: inst.configMap.JavaArchitecture?.trim() || undefined,
-        });
-      }
-    }
-
-    // Scan managed Java runtimes inside <dataDir>/java/ without running external binaries
-    const managedJavaRoot = path.join(this.config.dataDir, "java");
-    if (fs.existsSync(managedJavaRoot)) {
-      this.assertReadPath(managedJavaRoot);
-      try {
-        for (const entry of fs.readdirSync(managedJavaRoot, { withFileTypes: true })) {
-          if (!entry.isDirectory()) continue;
-          const homeDir = path.join(managedJavaRoot, entry.name);
-          const binCandidates = [
-            path.join(homeDir, "bin", "javaw.exe"),
-            path.join(homeDir, "bin", "java.exe"),
-            path.join(homeDir, "bin", "java"),
-            path.join(homeDir, "Contents", "Home", "bin", "java"),
-          ];
-          const foundBin = binCandidates.find((p) => fs.existsSync(p));
-          if (!foundBin) continue;
-          const releaseInfo = this.parseJavaReleaseFile(homeDir);
-          installs.push({
-            path: foundBin,
-            source: "managed_runtime",
-            version: releaseInfo.version,
-            implementor: releaseInfo.implementor,
-            arch: releaseInfo.arch,
-            exists: true,
-          });
-        }
-      } catch {
-        // Ignore unreadable java dir
-      }
-    }
-
-    return {
-      configured_java_path: configuredJavaPath,
-      pinned_javas: pinnedJavas,
-      installs,
-    };
+    return listJavaInstallsImpl(
+      {
+        dataDir: this.config.dataDir,
+        assertReadPath: (p) => this.assertReadPath(p),
+        readGlobalConfig: () => this.readGlobalConfig(),
+        resolveInstance: (id) => this.resolveInstance(id),
+        discoverInstances: () => this.discoverInstances(),
+      },
+      instanceId
+    );
   }
 
   getPrimaryInstanceDir(): string {

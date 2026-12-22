@@ -24,6 +24,36 @@ import {
   setPackwizTomlLockUpdate,
 } from "../parsers/packwiz.js";
 import { assertWithinRoots } from "../safety/pathGuard.js";
+import {
+  deleteMod as deleteModImpl,
+  installLocalDatapack as installLocalDatapackImpl,
+  listDataPacks as listDataPacksImpl,
+  listHintForFolder as listHintForFolderImpl,
+  listMods as listModsImpl,
+  listResourcePacks as listResourcePacksImpl,
+  listShaderPacks as listShaderPacksImpl,
+  ModsContext,
+  resolveDatapackTarget as resolveDatapackTargetImpl,
+  resolveFolderTarget as resolveFolderTargetImpl,
+  toggleMod as toggleModImpl,
+} from "./file/mods.js";
+import {
+  listModConfigs as listModConfigsImpl,
+  ModConfigsContext,
+  readModConfig as readModConfigImpl,
+  writeModConfig as writeModConfigImpl,
+} from "./file/modConfigs.js";
+import {
+  findAssociatedPackwizFiles as findAssociatedPackwizFilesImpl,
+  findInstalledFilesForProject as findInstalledFilesForProjectImpl,
+  getPackwizIndexDir as getPackwizIndexDirImpl,
+  listPackwizEntries as listPackwizEntriesImpl,
+  loadPackwizIndexMap as loadPackwizIndexMapImpl,
+  PackwizContext,
+  resetPackwizMetadata as resetPackwizMetadataImpl,
+  setPackwizLockUpdate as setPackwizLockUpdateImpl,
+  writePackwizModrinthMetadata as writePackwizModrinthMetadataImpl,
+} from "./file/packwiz.js";
 import { exportModList as exportModListImpl, exportModpack as exportModpackImpl } from "./file/export.js";
 import { listJavaInstalls as listJavaInstallsImpl } from "./file/java.js";
 import { listInstanceLogs as listInstanceLogsImpl, tailInstanceLog as tailInstanceLogImpl } from "./file/logs.js";
@@ -80,17 +110,6 @@ export type {
   WorldEntry,
 } from "./file/types.js";
 
-const MAX_CONFIG_READ_BYTES = 1024 * 1024;
-const ALLOWED_MOD_CONFIG_EXTENSIONS = new Set([
-  ".toml",
-  ".json",
-  ".json5",
-  ".cfg",
-  ".properties",
-  ".yaml",
-  ".yml",
-]);
-
 function parseJsonStringList(raw: string | undefined): string[] {
   if (!raw) return [];
   try {
@@ -103,34 +122,6 @@ function parseJsonStringList(raw: string | undefined): string[] {
 
 function resolveRelativeToDataDir(dataDir: string, candidate: string): string {
   return path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(dataDir, candidate);
-}
-
-function classifyModFile(filename: string): {
-  enabled: boolean;
-  baseName: string;
-  type: "zip" | "litemod" | "singlefile";
-} {
-  let enabled = true;
-  let name = filename;
-  if (name.endsWith(".disabled")) {
-    enabled = false;
-    name = name.slice(0, -9);
-  }
-
-  let type: "zip" | "litemod" | "singlefile" = "singlefile";
-  let baseName = name;
-  if (name.endsWith(".jar") || name.endsWith(".zip")) {
-    type = "zip";
-    baseName = name.slice(0, -4);
-  } else if (name.endsWith(".nilmod")) {
-    type = "zip";
-    baseName = name.slice(0, -7);
-  } else if (name.endsWith(".litemod")) {
-    type = "litemod";
-    baseName = name.slice(0, -8);
-  }
-
-  return { enabled, baseName, type };
 }
 
 export class FileAdapter {
@@ -460,29 +451,41 @@ export class FileAdapter {
     };
   }
 
+  private getPackwizContext(): PackwizContext {
+    return {
+      dataDir: this.config.dataDir,
+      assertReadPath: (p) => this.assertReadPath(p),
+      assertWritePath: (p) => this.assertWritePath(p),
+      assertSafeSingleSegment: (n, l) => this.assertSafeSingleSegment(n, l),
+      resolveInstance: (id) => this.resolveInstance(id),
+      assertInstanceWritable: (inst) => this.assertInstanceWritable(inst),
+      resolveFolderTarget: (inst, folder, world) => this.resolveFolderTarget(inst, folder, world),
+      listHintForFolder: (folder) => this.listHintForFolder(folder),
+      allocateTrashDir: (label) => this.allocateTrashDir(label),
+      renameIntoTrash: (src, dst) => this.renameIntoTrash(src, dst),
+    };
+  }
+
   private loadPackwizIndexMap(indexDir: string): Map<string, PackwizIndexMeta> {
-    const byFilename = new Map<string, PackwizIndexMeta>();
-    if (!fs.existsSync(indexDir)) return byFilename;
+    return loadPackwizIndexMapImpl(this.getPackwizContext(), indexDir);
+  }
 
-    let files: fs.Dirent[];
-    try {
-      files = fs.readdirSync(indexDir, { withFileTypes: true });
-    } catch {
-      return byFilename;
-    }
-
-    for (const f of files) {
-      if (!f.isFile() || !f.name.endsWith(".pw.toml")) continue;
-      try {
-        const meta = parsePackwizToml(fs.readFileSync(path.join(indexDir, f.name), "utf8"));
-        if (meta?.filename) {
-          byFilename.set(meta.filename, meta);
-        }
-      } catch {
-        // Ignore invalid metadata
-      }
-    }
-    return byFilename;
+  private getModsContext(): ModsContext {
+    return {
+      dataDir: this.config.dataDir,
+      assertReadPath: (p) => this.assertReadPath(p),
+      assertWritePath: (p) => this.assertWritePath(p),
+      assertSafeSingleSegment: (n, l) => this.assertSafeSingleSegment(n, l),
+      resolveInstance: (id) => this.resolveInstance(id),
+      assertInstanceWritable: (inst) => this.assertInstanceWritable(inst),
+      getPackwizIndexDir: (dir, folder) => this.getPackwizIndexDir(dir, folder),
+      loadPackwizIndexMap: (indexDir) => this.loadPackwizIndexMap(indexDir),
+      findAssociatedPackwizFiles: (dir, folder, fn) => this.findAssociatedPackwizFiles(dir, folder, fn),
+      isCountableEntry: (entry, kind) => this.isCountableEntry(entry, kind),
+      allocateTrashDir: (label) => this.allocateTrashDir(label),
+      renameIntoTrash: (src, dst) => this.renameIntoTrash(src, dst),
+      movePathSafely: (src, dst, label) => this.movePathSafely(src, dst, label),
+    };
   }
 
   async listMods(
@@ -490,69 +493,7 @@ export class FileAdapter {
     folder: "mods" | "coremods" | "nilmods" = "mods",
     options: { enabledOnly?: boolean; search?: string } = {}
   ): Promise<ModEntry[]> {
-    const inst = this.resolveInstance(instanceId);
-    const modsDir = path.join(inst.gameRoot, folder);
-    this.assertReadPath(modsDir);
-
-    if (!fs.existsSync(modsDir)) {
-      return [];
-    }
-
-    const indexByFile = this.loadPackwizIndexMap(path.join(modsDir, ".index"));
-    const entries = fs.readdirSync(modsDir, { withFileTypes: true });
-    const searchLower = options.search?.trim().toLowerCase();
-
-    const fileEntries = entries.filter((entry) => entry.isFile());
-    const mods: ModEntry[] = [];
-    const BATCH_SIZE = 8;
-
-    for (let i = 0; i < fileEntries.length; i += BATCH_SIZE) {
-      const batch = fileEntries.slice(i, i + BATCH_SIZE);
-      const batchResults = await Promise.all(
-        batch.map(async (entry): Promise<ModEntry | null> => {
-          const { enabled, baseName, type } = classifyModFile(entry.name);
-          if (options.enabledOnly && !enabled) return null;
-
-          const fullPath = path.join(modsDir, entry.name);
-          const stat = fs.statSync(fullPath);
-
-          const enabledFilename = enabled ? entry.name : entry.name.slice(0, -9);
-          const pw = indexByFile.get(enabledFilename) ?? indexByFile.get(entry.name);
-
-          const embedded =
-            type === "zip" || type === "litemod" ? await readEmbeddedModMetadata(fullPath) : null;
-
-          const displayName = pw?.name ?? embedded?.name ?? baseName;
-          if (searchLower) {
-            const hay = `${entry.name} ${displayName} ${embedded?.modId ?? ""}`.toLowerCase();
-            if (!hay.includes(searchLower)) return null;
-          }
-
-          const modItem: ModEntry = {
-            filename: entry.name,
-            base_name: baseName,
-            enabled,
-            type,
-            size_bytes: stat.size,
-          };
-          if (embedded?.modId) modItem.mod_id = embedded.modId;
-          if (displayName) modItem.name = displayName;
-          if (pw?.versionNumber ?? embedded?.version) modItem.version = pw?.versionNumber ?? embedded?.version;
-          if (pw?.loaders?.[0] ?? embedded?.loader) modItem.loader = pw?.loaders?.[0] ?? embedded?.loader;
-          if (pw?.provider) modItem.platform = pw.provider;
-          if (pw?.projectId) modItem.project_id = pw.projectId;
-          if (pw?.versionId) modItem.version_id = pw.versionId;
-          if (pw) modItem.lock_update = pw.lockUpdate === true;
-          return modItem;
-        })
-      );
-      for (const item of batchResults) {
-        if (item) mods.push(item);
-      }
-    }
-
-    mods.sort((a, b) => (a.name ?? a.base_name).localeCompare(b.name ?? b.base_name));
-    return mods;
+    return listModsImpl(this.getModsContext(), instanceId, folder, options);
   }
 
   listWorlds(instanceId: string): WorldEntry[] {
@@ -591,199 +532,36 @@ export class FileAdapter {
   }
 
   private listHintForFolder(folder: ModFolderKind): string {
-    if (folder === "resourcepacks") return "Call list_resourcepacks to inspect filenames.";
-    if (folder === "shaderpacks") return "Call list_shaderpacks to inspect filenames.";
-    if (folder === "datapacks") return "Call list_datapacks to inspect filenames.";
-    if (folder === "texturepacks") return "Call list_texturepacks to inspect filenames.";
-    return "Call list_mods to inspect filenames.";
+    return listHintForFolderImpl(folder);
   }
 
-  private resolveFolderTarget(
-    inst: DiscoveredInstance,
-    folder: ModFolderKind,
-    world?: string
-  ): {
-    targetDir: string;
-    folderLabel: string;
-    scope?: "global" | "world";
-    worldFolder?: string;
-    globalEnabled?: boolean;
-  } {
-    const trimmedWorld = world?.trim();
-    if (trimmedWorld) {
-      if (folder !== "datapacks") {
-        throw new PrismMcpError("INVALID_ARGS", "The 'world' parameter is only valid for datapacks.");
-      }
-      const cleanWorld = this.assertSafeSingleSegment(trimmedWorld, "world");
-      const savesDir = path.join(inst.gameRoot, "saves");
-      const worldDir = this.assertReadPath(assertWithinRoots(path.join(savesDir, cleanWorld), [savesDir]));
-      if (!fs.existsSync(worldDir) || !fs.statSync(worldDir).isDirectory()) {
-        throw new PrismMcpError(
-          "WORLD_NOT_FOUND",
-          `World '${cleanWorld}' not found in instance '${inst.summary.id}'.`,
-          "Call list_worlds to see available world folder names."
-        );
-      }
-      const targetDir = path.join(worldDir, "datapacks");
-      this.assertReadPath(targetDir);
-      return {
-        targetDir,
-        folderLabel: `saves/${cleanWorld}/datapacks`,
-        scope: "world",
-        worldFolder: cleanWorld,
-      };
-    }
-
-    if (folder === "datapacks") {
-      const rawRel = inst.configMap.GlobalDataPacksPath?.trim() || "";
-      const targetDir = rawRel
-        ? assertWithinRoots(path.resolve(inst.gameRoot, rawRel), [inst.gameRoot])
-        : path.join(inst.gameRoot, "datapacks");
-      this.assertReadPath(targetDir);
-      const rel = path.relative(inst.gameRoot, targetDir).replace(/\\/g, "/");
-      return {
-        targetDir,
-        folderLabel: rel || "datapacks",
-        scope: "global",
-        globalEnabled: inst.configMap.GlobalDataPacksEnabled?.toLowerCase() === "true",
-      };
-    }
-
-    const targetDir = path.join(inst.gameRoot, folder);
-    this.assertReadPath(targetDir);
-    return { targetDir, folderLabel: folder };
+  private resolveFolderTarget(inst: DiscoveredInstance, folder: ModFolderKind, world?: string) {
+    return resolveFolderTargetImpl(this.getModsContext(), inst, folder, world);
   }
 
-  resolveDatapackTarget(
-    instanceId: string,
-    world?: string
-  ): {
-    inst: DiscoveredInstance;
-    targetDir: string;
-    folderLabel: string;
-    scope: "global" | "world";
-    worldFolder?: string;
-    globalEnabled?: boolean;
-  } {
-    const inst = this.resolveInstance(instanceId);
-    const resolved = this.resolveFolderTarget(inst, "datapacks", world);
-    return {
-      inst,
-      targetDir: resolved.targetDir,
-      folderLabel: resolved.folderLabel,
-      scope: resolved.scope ?? "global",
-      worldFolder: resolved.worldFolder,
-      globalEnabled: resolved.globalEnabled,
-    };
-  }
-
-  private async listPackFolder(
-    instanceId: string,
-    folder: "resourcepacks" | "shaderpacks" | "datapacks",
-    options: { enabledOnly?: boolean; search?: string; world?: string } = {}
-  ): Promise<ResourcePackEntry[]> {
-    const inst = this.resolveInstance(instanceId);
-    const resolved = this.resolveFolderTarget(inst, folder, options.world);
-    const packDir = resolved.targetDir;
-    this.assertReadPath(packDir);
-    if (!fs.existsSync(packDir)) return [];
-
-    // Shaderpacks store *.pw.toml directly in shaderpacks/; resourcepacks & datapacks use .index/
-    const indexDir = this.getPackwizIndexDir(packDir, folder);
-    const indexByFile = this.loadPackwizIndexMap(indexDir);
-    const entries = fs
-      .readdirSync(packDir, { withFileTypes: true })
-      .filter((e) => this.isCountableEntry(e, "packs"));
-    const searchLower = options.search?.trim().toLowerCase();
-
-    const results: ResourcePackEntry[] = [];
-    const BATCH_SIZE = 8;
-
-    for (let i = 0; i < entries.length; i += BATCH_SIZE) {
-      const batch = entries.slice(i, i + BATCH_SIZE);
-      const batchOut = await Promise.all(
-        batch.map(async (entry): Promise<ResourcePackEntry | null> => {
-          const enabled = !entry.name.endsWith(".disabled");
-          if (options.enabledOnly && !enabled) return null;
-
-          const isDir = entry.isDirectory();
-          const enabledFilename = enabled ? entry.name : entry.name.slice(0, -9);
-          const pw = indexByFile.get(enabledFilename) ?? indexByFile.get(entry.name);
-          const strippedExt = enabledFilename.replace(/\.(zip|jar)$/i, "");
-          const fullPath = path.join(packDir, entry.name);
-          const stat = fs.statSync(fullPath);
-
-          const mcmeta = folder === "resourcepacks" || folder === "datapacks" ? await readPackMcmeta(fullPath, isDir) : null;
-          const displayName = pw?.name ?? strippedExt;
-
-          if (searchLower) {
-            const hay = `${entry.name} ${displayName} ${mcmeta?.description ?? ""}`.toLowerCase();
-            if (!hay.includes(searchLower)) return null;
-          }
-
-          const item: ResourcePackEntry = {
-            filename: entry.name,
-            name: displayName,
-            enabled,
-            is_dir: isDir,
-            size_bytes: isDir ? 0 : stat.size,
-          };
-          if (mcmeta?.pack_format !== undefined) item.pack_format = mcmeta.pack_format;
-          if (mcmeta?.description) item.description = mcmeta.description;
-          if (pw?.provider) item.platform = pw.provider;
-          if (pw?.projectId) item.project_id = pw.projectId;
-          if (pw?.versionId) item.version_id = pw.versionId;
-          if (pw) item.lock_update = pw.lockUpdate === true;
-          return item;
-        })
-      );
-      for (const r of batchOut) {
-        if (r) results.push(r);
-      }
-    }
-
-    results.sort((a, b) => a.name.localeCompare(b.name));
-    return results;
+  resolveDatapackTarget(instanceId: string, world?: string) {
+    return resolveDatapackTargetImpl(this.getModsContext(), instanceId, world);
   }
 
   async listResourcePacks(
     instanceId: string,
     options: { enabledOnly?: boolean; search?: string } = {}
   ): Promise<ResourcePackEntry[]> {
-    return this.listPackFolder(instanceId, "resourcepacks", options);
+    return listResourcePacksImpl(this.getModsContext(), instanceId, options);
   }
 
   async listShaderPacks(
     instanceId: string,
     options: { enabledOnly?: boolean; search?: string } = {}
   ): Promise<ShaderPackEntry[]> {
-    const items = await this.listPackFolder(instanceId, "shaderpacks", options);
-    return items.map(({ pack_format: _pf, description: _d, ...rest }) => rest);
+    return listShaderPacksImpl(this.getModsContext(), instanceId, options);
   }
 
   async listDataPacks(
     instanceId: string,
     options: { world?: string; enabledOnly?: boolean; search?: string } = {}
-  ): Promise<{
-    instance_id: string;
-    scope: "global" | "world";
-    world: string | null;
-    global_datapacks_enabled: boolean | null;
-    datapacks_dir: string;
-    folder_label: string;
-    datapacks: ResourcePackEntry[];
-  }> {
-    const target = this.resolveDatapackTarget(instanceId, options.world);
-    const items = await this.listPackFolder(target.inst.summary.id, "datapacks", options);
-    return {
-      instance_id: target.inst.summary.id,
-      scope: target.scope,
-      world: target.worldFolder ?? null,
-      global_datapacks_enabled: target.globalEnabled ?? null,
-      datapacks_dir: target.targetDir,
-      folder_label: target.folderLabel,
-      datapacks: items,
-    };
+  ) {
+    return listDataPacksImpl(this.getModsContext(), instanceId, options);
   }
 
   listJavaInstalls(instanceId?: string): JavaInstallsSummary {
@@ -909,91 +687,12 @@ export class FileAdapter {
     action: "enable" | "disable" | "toggle" = "toggle",
     folder: ModFolderKind = "mods",
     world?: string
-  ): {
-    instance_id: string;
-    folder: string;
-    old_filename: string;
-    new_filename: string;
-    old_path: string;
-    new_path: string;
-    enabled: boolean;
-    changed: boolean;
-  } {
-    const inst = this.resolveInstance(instanceId);
-    this.assertInstanceWritable(inst);
-    const cleanName = this.assertSafeSingleSegment(filename, "filename");
-    const resolved = this.resolveFolderTarget(inst, folder, world);
-    const targetDir = resolved.targetDir;
-    this.assertWritePath(targetDir);
-
-    const oldPath = this.assertWritePath(path.join(targetDir, cleanName));
-    if (!fs.existsSync(oldPath)) {
-      const altName = cleanName.endsWith(".disabled") ? cleanName.slice(0, -9) : `${cleanName}.disabled`;
-      const altExists = fs.existsSync(path.join(targetDir, altName));
-      throw new PrismMcpError(
-        "FILE_NOT_FOUND",
-        `File '${cleanName}' not found in '${targetDir}'.`,
-        altExists ? `Did you mean '${altName}'?` : this.listHintForFolder(folder)
-      );
-    }
-
-    const currentlyDisabled = cleanName.endsWith(".disabled");
-    const wantEnabled =
-      action === "enable" ? true : action === "disable" ? false : currentlyDisabled;
-
-    if ((wantEnabled && !currentlyDisabled) || (!wantEnabled && currentlyDisabled)) {
-      return {
-        instance_id: inst.summary.id,
-        folder: resolved.folderLabel,
-        old_filename: cleanName,
-        new_filename: cleanName,
-        old_path: oldPath,
-        new_path: oldPath,
-        enabled: wantEnabled,
-        changed: false,
-      };
-    }
-
-    const newFilename = wantEnabled ? cleanName.slice(0, -9) : `${cleanName}.disabled`;
-    const newPath = this.assertWritePath(path.join(targetDir, newFilename));
-    if (fs.existsSync(newPath)) {
-      throw new PrismMcpError(
-        "TARGET_EXISTS",
-        `Cannot rename '${cleanName}' to '${newFilename}': destination '${newPath}' already exists.`,
-        "Remove or rename the conflicting file first."
-      );
-    }
-
-    try {
-      fs.renameSync(oldPath, newPath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      throw new PrismMcpError(
-        code === "EBUSY" || code === "EPERM" || code === "EACCES" ? "FILE_LOCKED" : "FILESYSTEM_ERROR",
-        `Failed renaming '${oldPath}' -> '${newPath}' (${code ?? "error"}): ${err instanceof Error ? err.message : String(err)}`,
-        code === "EBUSY" || code === "EPERM"
-          ? "The file may be locked by a running Minecraft JVM on Windows."
-          : undefined
-      );
-    }
-
-    return {
-      instance_id: inst.summary.id,
-      folder: resolved.folderLabel,
-      old_filename: cleanName,
-      new_filename: newFilename,
-      old_path: oldPath,
-      new_path: newPath,
-      enabled: wantEnabled,
-      changed: true,
-    };
+  ) {
+    return toggleModImpl(this.getModsContext(), instanceId, filename, action, folder, world);
   }
 
-  getPackwizIndexDir(
-    targetDir: string,
-    folder: ModFolderKind
-  ): string {
-    return folder === "shaderpacks" ? targetDir : path.join(targetDir, ".index");
+  getPackwizIndexDir(targetDir: string, folder: ModFolderKind): string {
+    return getPackwizIndexDirImpl(targetDir, folder);
   }
 
   setPackwizLockUpdate(options: {
@@ -1003,68 +702,8 @@ export class FileAdapter {
     filename: string;
     action: "lock" | "unlock" | "toggle";
     dryRun?: boolean;
-  }): {
-    dry_run: boolean;
-    changed: boolean;
-    instance_id: string;
-    folder: string;
-    metadata_path: string;
-    filename: string | null;
-    previous_locked: boolean;
-    locked: boolean;
-  } {
-    const inst = this.resolveInstance(options.instanceId);
-    this.assertInstanceWritable(inst);
-    const resolved = this.resolveFolderTarget(inst, options.folder, options.world);
-    const targetDir = resolved.targetDir;
-    this.assertWritePath(targetDir);
-
-    const needle = options.filename.trim();
-    const entries = this.listPackwizEntries(targetDir, options.folder);
-    const matched = entries.find(
-      (e) => e.installedFilename === needle || e.meta.filename === needle || e.slug === needle
-    );
-    if (!matched) {
-      throw new PrismMcpError(
-        "MOD_METADATA_NOT_FOUND",
-        `No Packwiz .pw.toml metadata matching '${options.filename}' found in '${resolved.folderLabel}'.`,
-        this.listHintForFolder(options.folder)
-      );
-    }
-
-    this.assertWritePath(matched.metadataPath);
-    const prevLocked = matched.meta.lockUpdate === true;
-    const nextLocked = options.action === "lock" ? true : options.action === "unlock" ? false : !prevLocked;
-    const changed = prevLocked !== nextLocked;
-
-    if (!(options.dryRun ?? true) && changed) {
-      const updatedToml = setPackwizTomlLockUpdate(fs.readFileSync(matched.metadataPath, "utf8"), nextLocked);
-      const tmpPath = this.assertWritePath(
-        path.join(path.dirname(matched.metadataPath), `.${matched.metadataFilename}.${crypto.randomUUID()}.tmp`)
-      );
-      try {
-        fs.writeFileSync(tmpPath, updatedToml, "utf8");
-        fs.renameSync(tmpPath, matched.metadataPath);
-      } catch (err) {
-        try {
-          if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
-        } catch {
-          // ignore
-        }
-        throw err;
-      }
-    }
-
-    return {
-      dry_run: options.dryRun ?? true,
-      changed,
-      instance_id: inst.summary.id,
-      folder: resolved.folderLabel,
-      metadata_path: matched.metadataPath,
-      filename: matched.installedFilename ?? matched.meta.filename ?? null,
-      previous_locked: prevLocked,
-      locked: nextLocked,
-    };
+  }) {
+    return setPackwizLockUpdateImpl(this.getPackwizContext(), options);
   }
 
   resetPackwizMetadata(options: {
@@ -1073,63 +712,8 @@ export class FileAdapter {
     world?: string;
     filename: string;
     dryRun?: boolean;
-  }): {
-    dry_run: boolean;
-    reset: boolean;
-    instance_id: string;
-    folder: string;
-    original_metadata_paths: string[];
-    trash_paths: string[];
-  } {
-    const inst = this.resolveInstance(options.instanceId);
-    this.assertInstanceWritable(inst);
-    const resolved = this.resolveFolderTarget(inst, options.folder, options.world);
-    const targetDir = resolved.targetDir;
-    this.assertWritePath(targetDir);
-
-    const needle = options.filename.trim();
-    const entries = this.listPackwizEntries(targetDir, options.folder);
-    const matched = entries.filter(
-      (e) => e.installedFilename === needle || e.meta.filename === needle || e.slug === needle
-    );
-    if (matched.length === 0) {
-      throw new PrismMcpError(
-        "MOD_METADATA_NOT_FOUND",
-        `No Packwiz .pw.toml metadata matching '${options.filename}' found in '${resolved.folderLabel}'.`
-      );
-    }
-
-    const dryRun = options.dryRun ?? true;
-    const origPaths = matched.map((m) => this.assertWritePath(m.metadataPath));
-
-    if (dryRun) {
-      const plannedDir = path.join(this.config.dataDir, ".prism-mcp-trash", `<ISO-timestamp>-${derivePackwizSlug(needle)}-meta`);
-      return {
-        dry_run: true,
-        reset: false,
-        instance_id: inst.summary.id,
-        folder: resolved.folderLabel,
-        original_metadata_paths: origPaths,
-        trash_paths: matched.map((m) => path.join(plannedDir, m.metadataFilename)),
-      };
-    }
-
-    const trashDir = this.allocateTrashDir(`${derivePackwizSlug(needle)}-meta`);
-    const trashPaths: string[] = [];
-    for (const m of matched) {
-      const dest = this.assertWritePath(path.join(trashDir, m.metadataFilename));
-      this.renameIntoTrash(m.metadataPath, dest);
-      trashPaths.push(dest);
-    }
-
-    return {
-      dry_run: false,
-      reset: true,
-      instance_id: inst.summary.id,
-      folder: resolved.folderLabel,
-      original_metadata_paths: origPaths,
-      trash_paths: trashPaths,
-    };
+  }) {
+    return resetPackwizMetadataImpl(this.getPackwizContext(), options);
   }
 
   writePackwizModrinthMetadata(options: {
@@ -1138,88 +722,11 @@ export class FileAdapter {
     slug: string;
     entry: ModrinthPackwizWriteInput;
   }): string {
-    const indexDir = this.assertWritePath(this.getPackwizIndexDir(options.targetDir, options.folder));
-    fs.mkdirSync(indexDir, { recursive: true });
-
-    const safeSlug = derivePackwizSlug(options.slug);
-    const metaFilename = `${safeSlug}.pw.toml`;
-    const finalPath = this.assertWritePath(path.join(indexDir, metaFilename));
-
-    // Remove older Packwiz files in indexDir tracking the same Modrinth project or target filename
-    for (const dirent of fs.readdirSync(indexDir, { withFileTypes: true })) {
-      if (!dirent.isFile() || !dirent.name.endsWith(".pw.toml") || dirent.name === metaFilename) continue;
-      const candidate = path.join(indexDir, dirent.name);
-      try {
-        const parsed = parsePackwizToml(fs.readFileSync(candidate, "utf8"));
-        const sameModrinthProject =
-          parsed?.provider === "modrinth" && parsed.projectId === options.entry.projectId;
-        const sameTargetFile = parsed?.filename === options.entry.filename;
-        if (sameModrinthProject || sameTargetFile) {
-          this.assertWritePath(candidate);
-          fs.rmSync(candidate, { force: true });
-        }
-      } catch {
-        // Ignore unreadable unrelated toml
-      }
-    }
-
-    const tmpPath = this.assertWritePath(path.join(indexDir, `.${metaFilename}.${crypto.randomUUID()}.tmp`));
-    const content = serializeModrinthPackwizToml(options.entry);
-    try {
-      fs.writeFileSync(tmpPath, content, "utf8");
-      fs.renameSync(tmpPath, finalPath);
-    } catch (err) {
-      try {
-        if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
-      } catch {
-        // ignore cleanup error
-      }
-      throw err;
-    }
-    return finalPath;
+    return writePackwizModrinthMetadataImpl(this.getPackwizContext(), options);
   }
 
-  listPackwizEntries(
-    targetDir: string,
-    folder: ModFolderKind
-  ): PackwizEntryRecord[] {
-    this.assertReadPath(targetDir);
-    const indexDir = this.getPackwizIndexDir(targetDir, folder);
-    if (!fs.existsSync(indexDir)) return [];
-
-    const out: PackwizEntryRecord[] = [];
-    for (const f of fs.readdirSync(indexDir, { withFileTypes: true })) {
-      if (!f.isFile() || !f.name.endsWith(".pw.toml")) continue;
-      const full = path.join(indexDir, f.name);
-      try {
-        const meta = parsePackwizToml(fs.readFileSync(full, "utf8"));
-        if (!meta) continue;
-        let installedFilename: string | null = null;
-        let enabled = true;
-        if (meta.filename) {
-          const safeBase = this.assertSafeSingleSegment(meta.filename, "packwiz filename");
-          if (fs.existsSync(path.join(targetDir, safeBase))) {
-            installedFilename = safeBase;
-            enabled = true;
-          } else if (fs.existsSync(path.join(targetDir, `${safeBase}.disabled`))) {
-            installedFilename = `${safeBase}.disabled`;
-            enabled = false;
-          }
-        }
-        out.push({
-          metadataPath: full,
-          metadataFilename: f.name,
-          slug: f.name.replace(/\.pw\.toml$/i, ""),
-          meta,
-          installedFilename,
-          enabled,
-        });
-      } catch {
-        // Ignore unreadable or invalid .pw.toml files
-      }
-    }
-    out.sort((a, b) => a.slug.localeCompare(b.slug));
-    return out;
+  listPackwizEntries(targetDir: string, folder: ModFolderKind): PackwizEntryRecord[] {
+    return listPackwizEntriesImpl(this.getPackwizContext(), targetDir, folder);
   }
 
   findInstalledFilesForProject(
@@ -1228,65 +735,11 @@ export class FileAdapter {
     projectId: string,
     targetFilename?: string
   ): string[] {
-    this.assertWritePath(targetDir);
-    if (!fs.existsSync(targetDir)) return [];
-
-    const matched = new Set<string>();
-    const indexDir = this.getPackwizIndexDir(targetDir, folder);
-    if (fs.existsSync(indexDir)) {
-      for (const f of fs.readdirSync(indexDir, { withFileTypes: true })) {
-        if (!f.isFile() || !f.name.endsWith(".pw.toml")) continue;
-        const full = path.join(indexDir, f.name);
-        try {
-          const meta = parsePackwizToml(fs.readFileSync(full, "utf8"));
-          if (meta?.provider === "modrinth" && meta.projectId === projectId && meta.filename) {
-            const baseFile = this.assertSafeSingleSegment(meta.filename, "packwiz filename");
-            for (const candidate of [baseFile, `${baseFile}.disabled`]) {
-              const candidatePath = this.assertWritePath(path.join(targetDir, candidate));
-              if (fs.existsSync(candidatePath)) {
-                matched.add(candidate);
-              }
-            }
-          }
-        } catch {
-          // Ignore invalid or unsafe .pw.toml entries
-        }
-      }
-    }
-
-    if (targetFilename) {
-      const safeTarget = this.assertSafeSingleSegment(targetFilename, "target filename");
-      if (fs.existsSync(this.assertWritePath(path.join(targetDir, safeTarget)))) {
-        matched.add(safeTarget);
-      }
-    }
-
-    return Array.from(matched).sort();
+    return findInstalledFilesForProjectImpl(this.getPackwizContext(), targetDir, folder, projectId, targetFilename);
   }
 
-  private findAssociatedPackwizFiles(
-    targetDir: string,
-    folder: ModFolderKind,
-    filename: string
-  ): string[] {
-    const enabledName = filename.endsWith(".disabled") ? filename.slice(0, -9) : filename;
-    const indexDir = this.getPackwizIndexDir(targetDir, folder);
-    if (!fs.existsSync(indexDir)) return [];
-
-    const matched: string[] = [];
-    for (const f of fs.readdirSync(indexDir, { withFileTypes: true })) {
-      if (!f.isFile() || !f.name.endsWith(".pw.toml")) continue;
-      const full = path.join(indexDir, f.name);
-      try {
-        const meta = parsePackwizToml(fs.readFileSync(full, "utf8"));
-        if (meta?.filename === enabledName || meta?.filename === filename) {
-          matched.push(full);
-        }
-      } catch {
-        // Ignore corrupt toml
-      }
-    }
-    return matched;
+  private findAssociatedPackwizFiles(targetDir: string, folder: ModFolderKind, targetFilename: string) {
+    return findAssociatedPackwizFilesImpl(this.getPackwizContext(), targetDir, folder, targetFilename);
   }
 
   deleteMod(
@@ -1299,114 +752,8 @@ export class FileAdapter {
       permanent?: boolean;
       confirmName?: string;
     } = {}
-  ): {
-    dry_run: boolean;
-    deleted: boolean;
-    permanent: boolean;
-    instance_id: string;
-    folder: string;
-    original_path: string;
-    trash_path?: string;
-    deleted_metadata: string[];
-  } {
-    const folder = options.folder ?? "mods";
-    const dryRun = options.dryRun ?? true;
-    const permanent = options.permanent ?? false;
-
-    const inst = this.resolveInstance(instanceId);
-    this.assertInstanceWritable(inst);
-    const cleanName = this.assertSafeSingleSegment(filename, "filename");
-    const resolved = this.resolveFolderTarget(inst, folder, options.world);
-    const targetDir = resolved.targetDir;
-    this.assertWritePath(targetDir);
-
-    const sourcePath = this.assertWritePath(path.join(targetDir, cleanName));
-    if (!fs.existsSync(sourcePath)) {
-      throw new PrismMcpError(
-        "FILE_NOT_FOUND",
-        `File '${cleanName}' not found in '${targetDir}'.`,
-        this.listHintForFolder(folder)
-      );
-    }
-    const stat = fs.statSync(sourcePath);
-    if (folder !== "resourcepacks" && folder !== "shaderpacks" && folder !== "datapacks" && !stat.isFile()) {
-      throw new PrismMcpError("INVALID_TARGET", `'${sourcePath}' is not a mod file.`);
-    }
-
-    if (permanent) {
-      if (dryRun !== false) {
-        throw new PrismMcpError(
-          "CONFIRMATION_REQUIRED",
-          "permanent=true requires dry_run=false and confirm_name matching the filename exactly."
-        );
-      }
-      if (options.confirmName !== cleanName) {
-        throw new PrismMcpError(
-          "CONFIRMATION_MISMATCH",
-          `Permanent delete aborted: confirm_name must match '${cleanName}' exactly.`
-        );
-      }
-    }
-
-    const metaFiles = this.findAssociatedPackwizFiles(targetDir, folder, cleanName);
-
-    if (dryRun) {
-      const plannedTrashDir = path.join(
-        this.config.dataDir,
-        ".prism-mcp-trash",
-        `<ISO-timestamp>-${cleanName}`
-      );
-      return {
-        dry_run: true,
-        deleted: false,
-        permanent: false,
-        instance_id: inst.summary.id,
-        folder: resolved.folderLabel,
-        original_path: sourcePath,
-        trash_path: path.join(plannedTrashDir, cleanName),
-        deleted_metadata: metaFiles,
-      };
-    }
-
-    if (permanent) {
-      fs.rmSync(sourcePath, { recursive: stat.isDirectory(), force: false });
-      for (const mf of metaFiles) {
-        this.assertWritePath(mf);
-        if (fs.existsSync(mf)) fs.rmSync(mf, { force: true });
-      }
-      return {
-        dry_run: false,
-        deleted: true,
-        permanent: true,
-        instance_id: inst.summary.id,
-        folder: resolved.folderLabel,
-        original_path: sourcePath,
-        deleted_metadata: metaFiles,
-      };
-    }
-
-    const trashDir = this.allocateTrashDir(cleanName);
-    const trashTarget = this.assertWritePath(path.join(trashDir, cleanName));
-    this.renameIntoTrash(sourcePath, trashTarget);
-
-    const movedMeta: string[] = [];
-    for (const mf of metaFiles) {
-      if (!fs.existsSync(mf)) continue;
-      const destMeta = this.assertWritePath(path.join(trashDir, path.basename(mf)));
-      this.renameIntoTrash(mf, destMeta);
-      movedMeta.push(destMeta);
-    }
-
-    return {
-      dry_run: false,
-      deleted: true,
-      permanent: false,
-      instance_id: inst.summary.id,
-      folder: resolved.folderLabel,
-      original_path: sourcePath,
-      trash_path: trashTarget,
-      deleted_metadata: movedMeta,
-    };
+  ) {
+    return deleteModImpl(this.getModsContext(), instanceId, filename, options);
   }
 
   async installLocalDatapack(options: {
@@ -1415,150 +762,8 @@ export class FileAdapter {
     localPath: string;
     replace?: boolean;
     dryRun?: boolean;
-  }): Promise<{
-    dry_run: boolean;
-    installed: boolean;
-    source_type: "local";
-    instance_id: string;
-    scope: "global" | "world";
-    world: string | null;
-    global_datapacks_enabled: boolean | null;
-    folder: string;
-    source_path: string;
-    target_path: string;
-    filename: string;
-    size_bytes: number;
-    sha512: string;
-    pack_format?: number;
-    description?: string;
-    existing_files: string[];
-    trashed_files?: Array<{ original_path: string; trash_path?: string; trashed_metadata: string[] }>;
-  }> {
-    const target = this.resolveDatapackTarget(options.instanceId, options.world);
-    this.assertInstanceWritable(target.inst);
-    this.assertWritePath(target.targetDir);
-
-    const srcTrimmed = options.localPath.trim();
-    const resolvedLocal = path.isAbsolute(srcTrimmed)
-      ? path.resolve(srcTrimmed)
-      : path.resolve(this.config.dataDir, srcTrimmed);
-    const safeSourcePath = this.assertReadPath(resolvedLocal);
-    if (!fs.existsSync(safeSourcePath) || !fs.statSync(safeSourcePath).isFile()) {
-      throw new PrismMcpError("FILE_NOT_FOUND", `Local datapack archive '${safeSourcePath}' not found.`);
-    }
-
-    const safeFilename = this.assertSafeSingleSegment(path.basename(safeSourcePath), "datapack filename");
-    if (!safeFilename.toLowerCase().endsWith(".zip")) {
-      throw new PrismMcpError(
-        "INVALID_DATAPACK",
-        `Local datapack '${safeFilename}' must be a .zip archive.`
-      );
-    }
-
-    // Validate zip structure and path traversal / symlinks, then verify pack.mcmeta
-    await inspectZipArchive(safeSourcePath, (entryPath) => entryPath === "pack.mcmeta");
-    const mcmeta = await readPackMcmeta(safeSourcePath, false);
-    if (!mcmeta) {
-      throw new PrismMcpError(
-        "INVALID_DATAPACK",
-        `Local archive '${safeFilename}' does not contain a valid pack.mcmeta.`
-      );
-    }
-
-    const buf = fs.readFileSync(safeSourcePath);
-    const sha512 = crypto.createHash("sha512").update(buf).digest("hex");
-    const targetPath = this.assertWritePath(path.join(target.targetDir, safeFilename));
-    const existingFiles: string[] = [];
-    for (const candidate of [safeFilename, `${safeFilename}.disabled`]) {
-      const p = this.assertWritePath(path.join(target.targetDir, candidate));
-      if (fs.existsSync(p)) existingFiles.push(candidate);
-    }
-
-    const dryRun = options.dryRun ?? true;
-    const replace = options.replace ?? false;
-    if (!dryRun && existingFiles.length > 0 && !replace) {
-      throw new PrismMcpError(
-        "FILE_EXISTS",
-        `Datapack '${existingFiles.join(", ")}' already exists in '${target.targetDir}'.`,
-        "Pass replace=true to move old file(s) to trash and install the replacement."
-      );
-    }
-
-    if (dryRun) {
-      return {
-        dry_run: true,
-        installed: false,
-        source_type: "local",
-        instance_id: target.inst.summary.id,
-        scope: target.scope,
-        world: target.worldFolder ?? null,
-        global_datapacks_enabled: target.globalEnabled ?? null,
-        folder: target.folderLabel,
-        source_path: safeSourcePath,
-        target_path: targetPath,
-        filename: safeFilename,
-        size_bytes: buf.length,
-        sha512,
-        pack_format: mcmeta.pack_format,
-        description: mcmeta.description,
-        existing_files: existingFiles,
-      };
-    }
-
-    fs.mkdirSync(target.targetDir, { recursive: true });
-    const tmpPath = this.assertWritePath(
-      path.join(target.targetDir, `.prism-mcp-local-${crypto.randomUUID()}.tmp`)
-    );
-    const trashedFiles: Array<{ original_path: string; trash_path?: string; trashed_metadata: string[] }> = [];
-    try {
-      fs.copyFileSync(safeSourcePath, tmpPath);
-      if (replace) {
-        for (const existing of existingFiles) {
-          const trashed = this.deleteMod(target.inst.summary.id, existing, {
-            folder: "datapacks",
-            world: target.worldFolder,
-            dryRun: false,
-            permanent: false,
-          });
-          trashedFiles.push({
-            original_path: trashed.original_path,
-            trash_path: trashed.trash_path,
-            trashed_metadata: trashed.deleted_metadata,
-          });
-        }
-      }
-      if (fs.existsSync(targetPath)) {
-        throw new PrismMcpError("FILE_EXISTS", `Target file '${targetPath}' appeared concurrently.`);
-      }
-      fs.renameSync(tmpPath, targetPath);
-    } catch (err) {
-      try {
-        if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
-      } catch {
-        // ignore
-      }
-      throw err;
-    }
-
-    return {
-      dry_run: false,
-      installed: true,
-      source_type: "local",
-      instance_id: target.inst.summary.id,
-      scope: target.scope,
-      world: target.worldFolder ?? null,
-      global_datapacks_enabled: target.globalEnabled ?? null,
-      folder: target.folderLabel,
-      source_path: safeSourcePath,
-      target_path: targetPath,
-      filename: safeFilename,
-      size_bytes: buf.length,
-      sha512,
-      pack_format: mcmeta.pack_format,
-      description: mcmeta.description,
-      existing_files: existingFiles,
-      trashed_files: trashedFiles,
-    };
+  }) {
+    return installLocalDatapackImpl(this.getModsContext(), options);
   }
 
   deleteInstance(
@@ -2234,132 +1439,25 @@ export class FileAdapter {
     }
   }
 
-  private resolveModConfigPath(
-    inst: DiscoveredInstance,
-    relativePath: string,
-    forWrite: boolean
-  ): { configDir: string; fullPath: string; normalizedRel: string; ext: string } {
-    const clean = relativePath.trim();
-    if (!clean || clean.includes("\0") || path.isAbsolute(clean) || /^[a-zA-Z]:/.test(clean)) {
-      throw new PrismMcpError("PATH_TRAVERSAL", `Config file path '${relativePath}' must be relative to minecraft/config/.`);
-    }
-    const segments = clean.split(/[\\/]+/);
-    if (segments.some((s) => s === "" || s === "." || s === "..")) {
-      throw new PrismMcpError("PATH_TRAVERSAL", `Invalid relative config path '${relativePath}'.`);
-    }
-    const normalizedRel = segments.join("/");
-    const ext = path.extname(normalizedRel).toLowerCase();
-    if (!ALLOWED_MOD_CONFIG_EXTENSIONS.has(ext)) {
-      throw new PrismMcpError(
-        "UNSUPPORTED_CONFIG_TYPE",
-        `Unsupported config file extension '${ext || "(none)"}'. Allowed: ${Array.from(ALLOWED_MOD_CONFIG_EXTENSIONS).join(", ")}.`
-      );
-    }
-
-    const configDir = path.join(inst.gameRoot, "config");
-    const candidate = path.resolve(configDir, ...segments);
-    const guarded = forWrite
-      ? this.assertWritePath(assertWithinRoots(candidate, [configDir]))
-      : this.assertReadPath(assertWithinRoots(candidate, [configDir]));
-    this.assertNoSymlinkInside(configDir, guarded);
-    return { configDir, fullPath: guarded, normalizedRel, ext };
-  }
-
-  listModConfigs(
-    instanceId: string,
-    options: { search?: string } = {}
-  ): ModConfigFileEntry[] {
-    const inst = this.resolveInstance(instanceId);
-    const configDir = path.join(inst.gameRoot, "config");
-    this.assertReadPath(configDir);
-    if (!fs.existsSync(configDir)) return [];
-
-    const searchLower = options.search?.trim().toLowerCase();
-    const out: ModConfigFileEntry[] = [];
-
-    const walk = (dir: string, relPrefix: string) => {
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const e of entries) {
-        if (e.isSymbolicLink()) continue;
-        const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
-        const full = path.join(dir, e.name);
-        if (e.isDirectory()) {
-          walk(full, rel);
-          continue;
-        }
-        if (!e.isFile()) continue;
-        const ext = path.extname(e.name).toLowerCase();
-        if (!ALLOWED_MOD_CONFIG_EXTENSIONS.has(ext)) continue;
-        if (searchLower && !rel.toLowerCase().includes(searchLower)) continue;
-        const st = fs.statSync(full);
-        out.push({
-          relative_path: rel,
-          extension: ext,
-          size_bytes: st.size,
-          modified_ms: Math.floor(st.mtimeMs),
-        });
-      }
-    };
-
-    walk(configDir, "");
-    out.sort((a, b) => a.relative_path.localeCompare(b.relative_path));
-    return out;
-  }
-
-  readModConfig(
-    instanceId: string,
-    relativePath: string,
-    maxBytes = 262144
-  ): {
-    instance_id: string;
-    file: string;
-    extension: string;
-    size_bytes: number;
-    truncated: boolean;
-    redactions_applied: number;
-    content: string;
-  } {
-    const inst = this.resolveInstance(instanceId);
-    const { fullPath, normalizedRel, ext } = this.resolveModConfigPath(inst, relativePath, false);
-    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
-      throw new PrismMcpError(
-        "FILE_NOT_FOUND",
-        `Config file '${normalizedRel}' not found in '${inst.summary.id}'.`,
-        "Call list_mod_configs to see available config files."
-      );
-    }
-    const stat = fs.statSync(fullPath);
-    const cap = Math.min(Math.max(maxBytes, 256), MAX_CONFIG_READ_BYTES);
-    let rawText: string;
-    let truncated = false;
-    if (stat.size > cap) {
-      const buf = Buffer.allocUnsafe(cap);
-      const fd = fs.openSync(fullPath, "r");
-      try {
-        fs.readSync(fd, buf, 0, cap, 0);
-      } finally {
-        fs.closeSync(fd);
-      }
-      rawText = buf.toString("utf8");
-      truncated = true;
-    } else {
-      rawText = fs.readFileSync(fullPath, "utf8");
-    }
-    const redacted = redactLogText(rawText);
+  private getModConfigsContext(): ModConfigsContext {
     return {
-      instance_id: inst.summary.id,
-      file: normalizedRel,
-      extension: ext,
-      size_bytes: stat.size,
-      truncated,
-      redactions_applied: redacted.redactionsApplied,
-      content: redacted.text,
+      assertReadPath: (p) => this.assertReadPath(p),
+      assertWritePath: (p) => this.assertWritePath(p),
+      writeFileAtomic: (p, c) => this.writeFileAtomic(p, c),
+      resolveInstance: (id) => this.resolveInstance(id),
+      assertInstanceWritable: (inst) => this.assertInstanceWritable(inst),
+      assertNoSymlinkInside: (root, target) => this.assertNoSymlinkInside(root, target),
+      allocateTrashDir: (label) => this.allocateTrashDir(label),
+      renameIntoTrash: (src, dst) => this.renameIntoTrash(src, dst),
     };
+  }
+
+  listModConfigs(instanceId: string, options: { search?: string } = {}): ModConfigFileEntry[] {
+    return listModConfigsImpl(this.getModConfigsContext(), instanceId, options);
+  }
+
+  readModConfig(instanceId: string, relativePath: string, maxBytes = 262144) {
+    return readModConfigImpl(this.getModConfigsContext(), instanceId, relativePath, maxBytes);
   }
 
   writeModConfig(
@@ -2371,85 +1469,8 @@ export class FileAdapter {
       validateSyntax?: boolean;
       dryRun?: boolean;
     }
-  ): {
-    dry_run: boolean;
-    written: boolean;
-    created: boolean;
-    instance_id: string;
-    file: string;
-    path: string;
-    bytes: number;
-    backup_trash_path?: string;
-  } {
-    const inst = this.resolveInstance(instanceId);
-    this.assertInstanceWritable(inst);
-    const { fullPath, normalizedRel, ext } = this.resolveModConfigPath(inst, relativePath, true);
-    const exists = fs.existsSync(fullPath);
-    if (exists && !fs.statSync(fullPath).isFile()) {
-      throw new PrismMcpError("INVALID_TARGET", `'${fullPath}' exists and is not a regular file.`);
-    }
-    if (!exists && options.createIfMissing === false) {
-      throw new PrismMcpError("FILE_NOT_FOUND", `Config file '${normalizedRel}' does not exist and create_if_missing=false.`);
-    }
-    const byteLen = Buffer.byteLength(options.content, "utf8");
-    if (byteLen > MAX_CONFIG_READ_BYTES) {
-      throw new PrismMcpError("CONFIG_TOO_LARGE", `Config content (${byteLen} bytes) exceeds 1 MiB safety limit.`);
-    }
-
-    if (options.validateSyntax ?? true) {
-      if (ext === ".json") {
-        try {
-          JSON.parse(options.content);
-        } catch (err) {
-          throw new PrismMcpError(
-            "INVALID_CONFIG_SYNTAX",
-            `Invalid JSON in '${normalizedRel}': ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
-      } else if (ext === ".toml") {
-        try {
-          parseToml(options.content);
-        } catch (err) {
-          throw new PrismMcpError(
-            "INVALID_CONFIG_SYNTAX",
-            `Invalid TOML in '${normalizedRel}': ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
-      }
-    }
-
-    const dryRun = options.dryRun ?? true;
-    if (dryRun) {
-      return {
-        dry_run: true,
-        written: false,
-        created: !exists,
-        instance_id: inst.summary.id,
-        file: normalizedRel,
-        path: fullPath,
-        bytes: byteLen,
-      };
-    }
-
-    let backupTrashPath: string | undefined;
-    if (exists) {
-      const trashDir = this.allocateTrashDir(`cfg-${path.basename(fullPath)}`);
-      backupTrashPath = this.assertWritePath(path.join(trashDir, path.basename(fullPath)));
-      fs.mkdirSync(trashDir, { recursive: true });
-      fs.copyFileSync(fullPath, backupTrashPath);
-    }
-
-    this.writeFileAtomic(fullPath, options.content);
-    return {
-      dry_run: false,
-      written: true,
-      created: !exists,
-      instance_id: inst.summary.id,
-      file: normalizedRel,
-      path: fullPath,
-      bytes: byteLen,
-      ...(backupTrashPath ? { backup_trash_path: backupTrashPath } : {}),
-    };
+  ) {
+    return writeModConfigImpl(this.getModConfigsContext(), instanceId, relativePath, options);
   }
 
   private getExportContext() {

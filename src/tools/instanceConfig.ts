@@ -4,13 +4,15 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { CliAdapter } from "../adapters/CliAdapter.js";
 import { FileAdapter } from "../adapters/FileAdapter.js";
+import { WebAdapter } from "../adapters/WebAdapter.js";
 import { PrismMcpError } from "../errors.js";
 import { parseIni, removeIniKeys, serializeIni, setIniValue } from "../parsers/ini.js";
-import { parseMmcPack, serializeMmcPack } from "../parsers/mmcPack.js";
+import { MmcComponent, parseMmcPack, serializeMmcPack } from "../parsers/mmcPack.js";
 import { assertWithinRoots } from "../safety/pathGuard.js";
 import { redactConfigEntries } from "../safety/secretGuard.js";
-import { moveToTrash, writeFileAtomic } from "./fsHelpers.js";
-import { buildRunningWarnings, runTool } from "./helpers.js";
+import { resolveMetaComponents } from "../services/platform.js";
+import { allocateTrashPath, moveToTrash, writeFileAtomic } from "./fsHelpers.js";
+import { assertInstanceNotRunning, buildRunningWarnings, runTool } from "./helpers.js";
 
 const COMMAND_KEYS = new Set([
   "OverrideCommands",
@@ -36,7 +38,8 @@ const ICON_EXTS = new Set([".png", ".jpg", ".jpeg", ".svg", ".ico", ".webp"]);
 export function registerInstanceConfigTools(
   server: McpServer,
   fileAdapter: FileAdapter,
-  cliAdapter: CliAdapter
+  cliAdapter: CliAdapter,
+  webAdapter?: WebAdapter
 ): void {
   server.registerTool(
     "update_instance_settings",
@@ -367,4 +370,217 @@ export function registerInstanceConfigTools(
         };
       })
   );
+
+  if (webAdapter) {
+    const LOADER_UID_MAP = {
+      fabric: "net.fabricmc.fabric-loader",
+      quilt: "org.quiltmc.quilt-loader",
+      forge: "net.minecraftforge",
+      neoforge: "net.neoforged",
+    } as const;
+    const ALL_LOADER_UIDS = new Set<string>(Object.values(LOADER_UID_MAP));
+    const INTERMEDIARY_UID = "net.fabricmc.intermediary";
+
+    server.registerTool(
+      "install_loader",
+      {
+        description:
+          "Install or change a mod loader (fabric, quilt, forge, neoforge) on an existing Prism instance using Prism Meta dependency resolution. Defaults to dry_run=true showing exact component changes. Copies mmc-pack.json to backup before atomic write. Refuses if the instance JVM is running, running status is unknown, or Prism Launcher is confirmed running unless force=true.",
+        inputSchema: {
+          instance_id: z.string().min(1).describe("Instance directory ID or UUID"),
+          loader: z.enum(["fabric", "quilt", "forge", "neoforge"]).describe("Mod loader to install"),
+          loader_version: z.string().min(1).optional().describe("Optional explicit loader version (defaults to recommended/latest)"),
+          on_conflict: z
+            .enum(["refuse", "disable", "remove"])
+            .default("refuse")
+            .describe("How to handle a different enabled loader: refuse (default), disable, or remove"),
+          dry_run: z.boolean().default(true).describe("Preview component changes without writing mmc-pack.json (default true)"),
+          force: z.boolean().default(false).describe("Override running JVM, unknown status, or confirmed Prism checks"),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+        },
+      },
+      (args) =>
+        runTool(args, async (a) => {
+          const inst = fileAdapter.resolveInstance(a.instance_id);
+          fileAdapter.assertInstanceWritable(inst);
+
+          const packPath = path.join(inst.instanceRoot, "mmc-pack.json");
+          assertWithinRoots(packPath, [inst.instanceRoot]);
+          if (!fs.existsSync(packPath)) {
+            throw new PrismMcpError("FILE_NOT_FOUND", `mmc-pack.json not found in '${inst.summary.id}'.`);
+          }
+
+          const { runningStatus, launchStatus } = await cliAdapter.probeInstanceGuard(inst.summary.id);
+          const warnings = buildRunningWarnings(runningStatus, launchStatus.jvm_pid);
+          assertInstanceNotRunning(
+            `install loader '${a.loader}'`,
+            inst.summary.id,
+            runningStatus,
+            launchStatus.jvm_pid,
+            a.dry_run,
+            a.force
+          );
+          if (runningStatus.confidence === "confirmed" && !a.force && !a.dry_run) {
+            throw new PrismMcpError(
+              "PRISM_RUNNING",
+              warnings.join(" ") || "Prism Launcher is running; pass force=true."
+            );
+          }
+
+          const pack = parseMmcPack(fs.readFileSync(packPath, "utf8"));
+          const mcComp = pack.components.find((c) => c.uid === "net.minecraft");
+          const mcVersion = mcComp?.version?.trim();
+          if (!mcVersion) {
+            throw new PrismMcpError(
+              "MISSING_MC_COMPONENT",
+              `Instance '${inst.summary.id}' mmc-pack.json has no net.minecraft component version.`
+            );
+          }
+
+          const resolved = await resolveMetaComponents(
+            webAdapter,
+            mcVersion,
+            a.loader,
+            a.loader_version?.trim()
+          );
+
+          const targetLoaderUid = LOADER_UID_MAP[a.loader];
+          const targetUsesIntermediary = a.loader === "fabric" || a.loader === "quilt";
+          const targetComponents = resolved.components.filter((c) => c.uid !== "net.minecraft");
+
+          // Conflicts are enabled DIFFERENT loader components (not the same loader being upgraded/downgraded).
+          // Keep net.fabricmc.intermediary when switching between Fabric and Quilt.
+          const conflicts = pack.components.filter((c) => {
+            if (c.disabled === true) return false;
+            if (ALL_LOADER_UIDS.has(c.uid) && c.uid !== targetLoaderUid) return true;
+            if (!targetUsesIntermediary && c.uid === INTERMEDIARY_UID) return true;
+            return false;
+          });
+
+          const switchingLoader = conflicts.some((c) => ALL_LOADER_UIDS.has(c.uid) && c.uid !== targetLoaderUid);
+          if (conflicts.length > 0 && a.on_conflict === "refuse") {
+            const list = conflicts.map((c) => `${c.uid}${c.version ? ` (${c.version})` : ""}`).join(", ");
+            throw new PrismMcpError(
+              "LOADER_CONFLICT",
+              `Cannot install '${a.loader}' on '${inst.summary.id}': conflicting loader component(s) enabled: ${list}.`,
+              "Re-run with on_conflict='disable' or on_conflict='remove' to switch loaders."
+            );
+          }
+
+          const beforeComponents = pack.components.map((c) => ({ ...c }));
+          const nextComponents: MmcComponent[] = [];
+          const added: Array<{ uid: string; version: string }> = [];
+          const updated: Array<{ uid: string; old_version: string | null; new_version: string; re_enabled: boolean }> = [];
+          const disabled: Array<{ uid: string; version: string | null }> = [];
+          const removed: Array<{ uid: string; version: string | null }> = [];
+
+          const conflictUids = new Set(conflicts.map((c) => c.uid));
+          const targetByUid = new Map(targetComponents.map((c) => [c.uid, c]));
+          const handledTargetUids = new Set<string>();
+
+          for (const comp of pack.components) {
+            if (conflictUids.has(comp.uid)) {
+              if (a.on_conflict === "disable") {
+                disabled.push({ uid: comp.uid, version: comp.version ?? null });
+                nextComponents.push({ ...comp, disabled: true });
+              } else {
+                removed.push({ uid: comp.uid, version: comp.version ?? null });
+              }
+              continue;
+            }
+
+            const target = targetByUid.get(comp.uid);
+            if (target) {
+              handledTargetUids.add(comp.uid);
+              const oldVersion = comp.version ?? null;
+              const newVersion = target.version ?? "";
+              const wasDisabled = comp.disabled === true;
+              if (oldVersion !== newVersion || wasDisabled) {
+                updated.push({ uid: comp.uid, old_version: oldVersion, new_version: newVersion, re_enabled: wasDisabled });
+              }
+              nextComponents.push({
+                ...comp,
+                version: newVersion,
+                cachedVersion: newVersion,
+                disabled: false,
+              });
+              continue;
+            }
+
+            nextComponents.push({ ...comp });
+          }
+
+          for (const target of targetComponents) {
+            if (!handledTargetUids.has(target.uid)) {
+              added.push({ uid: target.uid, version: target.version ?? "" });
+              nextComponents.push({
+                uid: target.uid,
+                version: target.version,
+                cachedVersion: target.version,
+                disabled: false,
+              });
+            }
+          }
+
+          if (switchingLoader) {
+            warnings.push(
+              "Switching mod loaders: existing mods in this instance may be incompatible with the new loader. No mods were moved or deleted."
+            );
+          }
+
+          const changed = added.length > 0 || updated.length > 0 || disabled.length > 0 || removed.length > 0;
+          const alreadyInstalled = !changed;
+
+          if (a.dry_run || alreadyInstalled) {
+            return {
+              dry_run: a.dry_run,
+              changed: false,
+              already_installed: alreadyInstalled,
+              instance_id: inst.summary.id,
+              mc_version: mcVersion,
+              loader: a.loader,
+              loader_version: resolved.loaderVersion,
+              on_conflict: a.on_conflict,
+              added,
+              updated,
+              disabled,
+              removed,
+              before_components: beforeComponents,
+              after_components: nextComponents,
+              backup_path: null,
+              note: alreadyInstalled ? `Requested loader setup (${a.loader} ${resolved.loaderVersion}) is already installed; nothing written.` : undefined,
+              warnings,
+            };
+          }
+
+          // Copy (do NOT move) mmc-pack.json so original stays intact if writeFileAtomic fails.
+          const backupPath = allocateTrashPath(fileAdapter.getDataDir(), `mmc-pack-${inst.summary.id}.json`);
+          fs.copyFileSync(packPath, backupPath);
+          writeFileAtomic(packPath, serializeMmcPack({ ...pack, components: nextComponents }));
+
+          return {
+            dry_run: false,
+            changed: true,
+            already_installed: false,
+            instance_id: inst.summary.id,
+            mc_version: mcVersion,
+            loader: a.loader,
+            loader_version: resolved.loaderVersion,
+            on_conflict: a.on_conflict,
+            added,
+            updated,
+            disabled,
+            removed,
+            before_components: beforeComponents,
+            after_components: nextComponents,
+            backup_path: backupPath,
+            warnings,
+          };
+        })
+    );
+  }
 }

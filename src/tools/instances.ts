@@ -7,7 +7,7 @@ import { WebAdapter } from "../adapters/WebAdapter.js";
 import { PrismMcpError } from "../errors.js";
 import { RunningPrismStatus } from "../safety/runningGuard.js";
 import { buildRunningWarnings, paginate, runTool } from "./helpers.js";
-import { resolveMetaComponents } from "./platform.js";
+import { resolveMetaComponents } from "../services/platform.js";
 
 function assertInstanceMutationAllowed(
   actionVerb: string,

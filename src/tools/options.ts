@@ -2,10 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { CliAdapter } from "../adapters/CliAdapter.js";
 import { FileAdapter } from "../adapters/FileAdapter.js";
 import { assertWithinRoots } from "../safety/pathGuard.js";
 import { moveToTrash, writeFileAtomic } from "./fsHelpers.js";
-import { runTool } from "./helpers.js";
+import { assertInstanceNotRunning, buildRunningWarnings, runTool } from "./helpers.js";
 
 function parseOptionsTxt(raw: string): { entries: Map<string, string>; order: string[] } {
   const entries = new Map<string, string>();
@@ -36,7 +37,11 @@ function serializeOptionsTxt(entries: Map<string, string>, order: string[]): str
   return lines.join("\n") + (lines.length ? "\n" : "");
 }
 
-export function registerOptionsTools(server: McpServer, fileAdapter: FileAdapter): void {
+export function registerOptionsTools(
+  server: McpServer,
+  fileAdapter: FileAdapter,
+  cliAdapter?: CliAdapter
+): void {
   server.registerTool(
     "read_game_options",
     {
@@ -88,6 +93,7 @@ export function registerOptionsTools(server: McpServer, fileAdapter: FileAdapter
         set: z.record(z.string(), z.string()).optional().describe("Key/value pairs to set in options.txt"),
         remove: z.array(z.string().min(1)).optional().describe("Keys to remove from options.txt"),
         dry_run: z.boolean().default(true).describe("Preview changes without writing options.txt"),
+        force: z.boolean().default(false).describe("Allow writing even if the instance JVM is confirmed running"),
       },
       annotations: {
         readOnlyHint: false,
@@ -96,11 +102,25 @@ export function registerOptionsTools(server: McpServer, fileAdapter: FileAdapter
       },
     },
     (args) =>
-      runTool(args, (a) => {
+      runTool(args, async (a) => {
         const inst = fileAdapter.resolveInstance(a.instance_id);
         fileAdapter.assertInstanceWritable(inst);
         const filePath = path.join(inst.gameRoot, "options.txt");
         assertWithinRoots(filePath, [inst.gameRoot]);
+
+        const warnings: string[] = [];
+        if (cliAdapter) {
+          const { runningStatus, launchStatus } = await cliAdapter.probeInstanceGuard(inst.summary.id);
+          warnings.push(...buildRunningWarnings(runningStatus, launchStatus.jvm_pid));
+          assertInstanceNotRunning(
+            "write options.txt",
+            inst.summary.id,
+            runningStatus,
+            launchStatus.jvm_pid,
+            a.dry_run,
+            a.force
+          );
+        }
 
         const exists = fs.existsSync(filePath);
         const parsed = exists

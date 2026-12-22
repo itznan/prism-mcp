@@ -35,7 +35,7 @@ Install and configure the `prism-mcp` MCP server from https://github.com/itznan/
      - `args`: `["<ABSOLUTE_PATH_TO>/prism-mcp/dist/index.js"]`
      - Optional `env`: `{ "PRISM_DATA_DIR": "...", "PRISM_BIN": "..." }` only if non-standard paths are needed
    - Note: Keep `PRISM_ALLOW_EXTRA_DIRS` unset unless I explicitly ask to allow writes to `AdditionalInstanceDirs`.
-5. **Verify**: Run `npx @modelcontextprotocol/inspector --cli --method tools/list -- node "<ABSOLUTE_PATH_TO>/prism-mcp/dist/index.js"` (and reload/tell me how to reload my MCP client) to confirm the 38 tools are registered cleanly.
+5. **Verify**: Run `npx @modelcontextprotocol/inspector --cli --method tools/list -- node "<ABSOLUTE_PATH_TO>/prism-mcp/dist/index.js"` (and restart/reload your MCP client) to confirm the 64 tools are registered cleanly.
 ````
 
 ---
@@ -101,6 +101,8 @@ claude mcp add --transport stdio prism -- node /absolute/path/to/prism-mcp/dist/
 ```
 
 > **Tip:** If your Prism Launcher data directory and executable are in standard OS locations, you can omit `"env"` and let `prism-mcp` auto-detect them.
+>
+> **Important:** After running `npm run build` (or pulling updates), **restart your MCP client** so it unloads the old Node process and loads the rebuilt `dist/index.js`.
 
 ### Environment Variables
 
@@ -122,16 +124,18 @@ claude mcp add --transport stdio prism -- node /absolute/path/to/prism-mcp/dist/
 - **Path Containment & Zip Protection**: All reads/writes resolve symlinks with `fs.realpathSync` and reject escapes outside `dataDir` / allowed instance roots. Modpack/datapack archives stream through `yauzl` with per-entry zip-slip, symlink, entry-count, and uncompressed-byte limits. `read_mod_config` / `write_mod_config` restrict edits to text config extensions (`.toml`, `.json`, `.json5`, `.cfg`, `.properties`, `.yaml`, `.yml`) inside `minecraft/config/` with syntax validation (`.json`, `.toml`) and backup-to-trash on overwrite. `get_instance_logs` restricts `hs_err_pid*` reads to single plain filenames.
 - **Unsafe Import Key Stripping**: `import_modpack` strips `PreLaunchCommand`, `WrapperCommand`, `PostExitCommand`, `JavaPath`, `JvmArgs`, `Env`, and paired `Override*` keys by default, surfaces them in `dry_run` output, and requires `keep_unsafe_config: true` to preserve them.
 - **Dry-Run & Reversible Trash**: Mutating tools default to `dry_run: true`. Deletions move targets into `<dataDir>/.prism-mcp-trash/<ISO-timestamp>-<name>/` by atomic rename and can be undone via `list_trashed_instances` + `restore_instance`; `permanent: true` on deletions requires both `dry_run: false` and an exact `confirm_name` match.
-- **Running-Prism Detection (`runningGuard`)**: Uses OS process checks combined with `<tmpdir>/pl*-lockfile` inspection. Destructive and structural actions (`delete_instance`, `delete_mod`, `rename_instance`, `restore_instance`, `manage_instance_groups` `delete_group`, `manage_mod_metadata` `reset`, `install_datapack` with `replace=true`, `export_modpack` with `overwrite=true`) refuse execution when Prism is confirmed running, live JVM conflicts exist, or process probing fails (`running: "unknown"`) unless `force: true` is passed.
+- **Running-Prism & Running-JVM Detection (`runningGuard` + `assertInstanceNotRunning`)**: Uses OS process checks combined with `<tmpdir>/pl*-lockfile` inspection (one process probe per guarded tool call via `probeInstanceGuard`).
+  - **Refuse on running instance JVM or unknown status (unless `dry_run=true` or `force=true`)**: `toggle_mod`, `delete_mod`, `install_loader`, `delete_world`, `rename_world`, `copy_world`, `export_world`, `install_mod`, `update_mod`, `write_game_options`, and `manage_servers` throw `INSTANCE_RUNNING` when the target instance's Minecraft JVM is confirmed running, and `RUNNING_STATUS_UNKNOWN` when the OS process probe fails. When **only Prism Launcher** is running (no instance JVM), `toggle_mod`, `delete_mod`, `copy_world`, `export_world`, `install_mod`, `update_mod`, `write_game_options`, and `manage_servers` warn and proceed.
+  - **Also refuse on confirmed running Prism Launcher (unless `dry_run=true` or `force=true`)**: `install_loader`, `delete_world`, `rename_world`, `delete_instance`, `rename_instance`, `restore_instance`, `update_instance_settings`, `manage_components`, `update_global_settings`, `manage_instance_groups` (`delete_group`), `manage_mod_metadata` (`reset`), `install_datapack` (`replace=true`), and `export_modpack` (`overwrite=true`).
 - **Download Integrity**: `install_mod`, `update_mod`, `install_datapack`, and `.mrpack` imports enforce HTTPS allowed hosts (`cdn.modrinth.com`, `github.com`, `raw.githubusercontent.com`, `gitlab.com`, `edge.forgecdn.net`, `mediafilez.forgecdn.net` for `.mrpack`), re-validate redirect `Location` targets (up to 5 hops), enforce size limits (default 100 MiB/file), verify SHA-512/SHA-1 hashes before atomic rename, clean up temp streams on error, and manage Packwiz `.pw.toml` metadata atomically.
 
 ---
 
 ## Catalog
 
-### Tools (38)
+### Tools (64)
 
-#### Instances, Groups, Notes & Recovery
+#### Instances, Groups, Notes, Config, Components & Recovery
 
 | Tool | Description | Mode |
 |---|---|---|
@@ -147,42 +151,68 @@ claude mcp add --transport stdio prism -- node /absolute/path/to/prism-mcp/dist/
 | `manage_instance_groups` | Create, rename, or delete groups and assign/unassign instances in `instgroups.json` atomically (`dry_run: true` default). | Write |
 | `get_instance_notes` | Read instance notes from `instance.cfg` (`notes` key) and `notes.txt`. | Read (`readOnlyHint`, `idempotentHint`) |
 | `update_instance_notes` | Update instance notes in `instance.cfg` and/or `notes.txt` atomically (`dry_run: true` default). | Write (`idempotentHint`) |
+| `update_instance_settings` | Update `instance.cfg` keys (forbids secret keys; gates command/`Env` keys behind `allow_commands: true`; `dry_run: true` default). | Write (`idempotentHint`) |
+| `manage_components` | Inspect or edit `mmc-pack.json` components (`list`, `set_version`, `add`, `remove`, `toggle_disabled`, `reorder`; `dry_run: true` default). | Write |
+| `install_loader` | Install or switch mod loader (`fabric`, `quilt`, `forge`, `neoforge`) on an existing instance with Prism Meta validation (`on_conflict`: `refuse`\|`disable`\|`remove`, default `refuse`; keeps `net.fabricmc.intermediary` between Fabric/Quilt; copies `mmc-pack.json` backup before atomic write; `dry_run: true` default; warns about mod incompatibility when switching; no-op if already installed). | Write |
+| `set_instance_icon` | Set `iconKey` in `instance.cfg`, optionally copying an image from `<dataDir>` into `<dataDir>/icons/` (`dry_run: true` default). | Write (`idempotentHint`) |
+| `create_shortcut` | Create a launch shortcut script inside `<dataDir>/shortcuts/` (`dry_run: true` default). | Write (`idempotentHint`) |
+| `get_global_settings` | Read secret-redacted settings from `<dataDir>/prismlauncher.cfg`. | Read (`readOnlyHint`, `idempotentHint`) |
+| `update_global_settings` | Update non-secret settings in `prismlauncher.cfg` (command/external-tool keys require `allow_commands: true`; `dry_run: true` default). | Write (`idempotentHint`) |
 | `list_accounts` | Strict allowlist summary (`name`, `type`, `is_default`) from `accounts.json`. | Read (`readOnlyHint`, `idempotentHint`) |
 
-#### Mods, Resource Packs, Shaders, Datapacks & Configs
+#### Mods, Resource Packs, Shaders, Texture Packs, Datapacks & Configs
 
 | Tool | Description | Mode |
 |---|---|---|
 | `list_mods` | List jars/files in `mods/`, `coremods/`, or `nilmods/` with `.disabled`, archive, `lock_update`, and `.pw.toml` metadata. | Read (`readOnlyHint`, `idempotentHint`) |
 | `list_resourcepacks` | List `resourcepacks/` with enabled state, `pack.mcmeta`, `lock_update`, and `.pw.toml` metadata. | Read (`readOnlyHint`, `idempotentHint`) |
 | `list_shaderpacks` | List `shaderpacks/` with enabled state (ignoring `.zip.txt` sidecars), `lock_update`, and `.pw.toml` metadata. | Read (`readOnlyHint`, `idempotentHint`) |
+| `list_texturepacks` | List legacy texture packs in `texturepacks/` with enabled state. | Read (`readOnlyHint`, `idempotentHint`) |
 | `list_datapacks` | List global (`datapacks/`) or per-world (`saves/<world>/datapacks/`) datapacks with `pack.mcmeta` and `.pw.toml` metadata. | Read (`readOnlyHint`, `idempotentHint`) |
 | `search_mods` | Search Modrinth v2 projects (`mod`, `resourcepack`, `shader`, `datapack`, `modpack`) with optional `instance_id` auto-inference. | Read (`readOnlyHint`, `idempotentHint`) |
 | `list_game_versions` | List Minecraft or loader (`fabric`, `quilt`, `forge`, `neoforge`) versions from `meta.prismlauncher.org/v1/`. | Read (`readOnlyHint`, `idempotentHint`) |
-| `install_mod` | Resolve compatible Modrinth mod/resourcepack/shaderpack, optionally include dependencies, verify hashes, write `.pw.toml`, and install (`dry_run: true` default). | Write |
+| `install_mod` | Resolve compatible Modrinth mod/resourcepack/shaderpack, optionally include dependencies, verify hashes, write `.pw.toml`, and install (`dry_run: true` default; `force: true` overrides running/unknown checks). | Write |
 | `install_datapack` | Install a global or per-world datapack from Modrinth or a validated local `.zip` inside `dataDir` (`dry_run: true` default). | Write |
+| `import_resource` | Copy a local `.jar`/`.zip`/`.litemod`/`.nilmod` from `<dataDir>` into `mods/`, `resourcepacks/`, `shaderpacks/`, `texturepacks/`, or `datapacks/` (`dry_run: true` default). | Write |
 | `check_mod_updates` | Check `.pw.toml`-tracked Modrinth mods/packs/datapacks for newer versions respecting `x-prismlauncher-lock-update`. | Read (`readOnlyHint`, `idempotentHint`) |
-| `update_mod` | Update unlocked Modrinth mods/packs/datapacks or switch to an explicit `version_id` (`dry_run: true` default). | Write |
+| `update_mod` | Update unlocked Modrinth mods/packs/datapacks or switch to an explicit `version_id` (`dry_run: true` default; `force: true` overrides running/unknown checks). | Write |
 | `set_mod_update_lock` | Lock, unlock, or toggle `x-prismlauncher-lock-update` in `.pw.toml` metadata (`dry_run: true` default). | Write (`idempotentHint`) |
 | `manage_mod_metadata` | Reset (trash `.pw.toml`) or relink local mods/packs/datapacks to Modrinth by SHA-512/SHA-1 (`dry_run: true` default). | Write |
-| `toggle_mod` | Enable, disable, or toggle `.disabled` suffix on mods, resource packs, shader packs, or global/world datapacks. | Write (`idempotentHint`) |
-| `delete_mod` | Move mod, pack, or datapack (+ matching `.pw.toml`) to `.prism-mcp-trash/` (`dry_run: true` default; `permanent: true` requires `confirm_name`). | Destructive (`destructiveHint`) |
+| `toggle_mod` | Enable, disable, or toggle `.disabled` suffix on mods, resource packs, shader packs, texture packs, or global/world datapacks (`force: true` overrides running JVM / unknown status). | Write (`idempotentHint`) |
+| `delete_mod` | Move mod, resource pack, shader pack, texture pack, or datapack (+ matching `.pw.toml`) to `.prism-mcp-trash/` (`dry_run: true` default; `permanent: true` requires `confirm_name`; `force: true` overrides running JVM / unknown status). | Destructive (`destructiveHint`) |
 | `list_mod_configs` | List text config files (`.toml`, `.json`, `.json5`, `.cfg`, `.properties`, `.yaml`, `.yml`) in `minecraft/config/`. | Read (`readOnlyHint`, `idempotentHint`) |
 | `read_mod_config` | Read a text config file inside `minecraft/config/` with strict containment checks and secret redaction. | Read (`readOnlyHint`, `idempotentHint`) |
 | `write_mod_config` | Safely create/update a config file in `minecraft/config/` with syntax validation (`.json`/`.toml`), trash backup, and atomic write (`dry_run: true` default). | Write (`idempotentHint`) |
+| `read_game_options` | Read `<gameRoot>/options.txt` with optional key/prefix filtering. | Read (`readOnlyHint`, `idempotentHint`) |
+| `write_game_options` | Update or remove keys in `<gameRoot>/options.txt` with trash backup and atomic write (`dry_run: true` default; `force: true` overrides running/unknown checks). | Write (`idempotentHint`) |
 
-#### Import / Export, Worlds, Logs & Launches
+#### Import / Export, Worlds, Servers, Screenshots, Logs & Launches
 
 | Tool | Description | Mode |
 |---|---|---|
 | `import_modpack` | Streaming `.mrpack` / MultiMC `.zip` import (strips unsafe command/Java/Env keys by default; `dry_run: true`), or GUI `--import` fallback with `allow_gui_import: true`. | Write |
 | `export_modpack` | Export instance to `.mrpack` (`modrinth.index.json` + `overrides/`, atomic write, `dry_run: true` default). | Write |
+| `export_instance` | Export instance as a MultiMC/Prism `.zip` archive inside `<dataDir>` (`dry_run: true` default). | Write |
 | `export_mod_list` | Export installed mod list formatted as `markdown`, `json`, `csv`, or `plaintext`. | Read (`readOnlyHint`, `idempotentHint`) |
 | `list_worlds` | Parse gzipped NBT `level.dat` for `saves/` (folder name, display name, game type, seed, last played). | Read (`readOnlyHint`, `idempotentHint`) |
+| `copy_world` | Duplicate a singleplayer world folder inside `saves/` (`dry_run: true` default; `force: true` overrides running/unknown checks). | Write |
+| `rename_world` | Rename a world's `LevelName` and/or folder (`dry_run: true` default; refuses on running JVM, unknown status, or confirmed Prism unless `force: true`). | Write |
+| `delete_world` | Trash or permanently delete a singleplayer world (`dry_run: true` default; `permanent: true` requires `confirm_name`; refuses on running JVM, unknown status, or confirmed Prism unless `force: true`). | Destructive (`destructiveHint`) |
+| `reset_world_icon` | Move a world's `icon.png` to trash (`dry_run: true` default). | Write (`idempotentHint`) |
+| `export_world` | Export a world folder to a `.zip` archive inside `<dataDir>` (`dry_run: true` default; `force: true` overrides running/unknown checks). | Write |
+| `import_world` | Import a validated world `.zip` from `<dataDir>` into `saves/` (`dry_run: true` default). | Write |
+| `list_servers` | List multiplayer servers from `<gameRoot>/servers.dat`. | Read (`readOnlyHint`, `idempotentHint`) |
+| `manage_servers` | Add, update, remove, or reorder entries in `servers.dat` with trash backup (`dry_run: true` default; `force: true` overrides running/unknown checks). | Write |
+| `ping_server` | Send a read-only TCP Minecraft Server List Ping (status, latency, version, players, MOTD). | Read (`readOnlyHint`, `idempotentHint`) |
+| `list_screenshots` | List screenshots in `<gameRoot>/screenshots/` newest-first. | Read (`readOnlyHint`, `idempotentHint`) |
+| `rename_screenshot` | Rename a screenshot in `<gameRoot>/screenshots/` (`dry_run: true` default). | Write |
+| `delete_screenshot` | Trash or permanently delete a screenshot (`dry_run: true` default; `permanent: true` requires `confirm_name`). | Destructive (`destructiveHint`) |
 | `get_instance_logs` | List logs/crash reports or tail `latest.log`, crash reports, plain-filename `hs_err_pid*`, `.log.gz`, or launcher log (redacted & capped). | Read (`readOnlyHint`, `idempotentHint`) |
+| `clean_logs` | Move rotated `*.log.gz`, crash reports, and `hs_err_pid*.log` to trash (`dry_run: true` default). | Destructive (`destructiveHint`) |
 | `list_java_installs` | List configured `JavaPath` / `PinnedJavaPaths` and `<dataDir>/java/*/release` runtimes without executing binaries. | Read (`readOnlyHint`, `idempotentHint`) |
 | `get_launch_status` | Probe OS Java processes (`natives` + `org.prismlauncher.EntryPoint`) and logs for `starting`/`running`/`exited`/`unknown`. | Read (`readOnlyHint`, `idempotentHint`) |
 | `launch_instance` | Spawn `prismlauncher -d <dataDir> --launch <id>` (with optional `server`/`world`/`profile`/`offline`) and return immediately. | Write |
+| `stop_instance` | Signal a running instance's JVM PID (`SIGTERM`, or `SIGKILL` with `force: true`; `dry_run: true` default). | Destructive (`destructiveHint`) |
 
 ### Resources & Resource Templates (5)
 
@@ -200,7 +230,7 @@ claude mcp add --transport stdio prism -- node /absolute/path/to/prism-mcp/dist/
 |---|---|---|
 | `diagnose-crash` | `instance_id` (required) | Collects instance metadata, installed mods, and redacted tails of the newest crash report and `latest.log` (or `PrismLauncher-0.log`) for crash triage. |
 | `setup-modded-instance` | `mc_version` (required), `loader` (required), `mods` (optional comma-separated slugs/IDs) | Validates versions against `meta.prismlauncher.org/v1/` and generates a `dry_run=true`-first `create_instance` + `install_mod` setup plan. |
-| `update-mods-check` | `instance_id` (required) | Inspects installed mods, queries Modrinth for newer compatible versions of `.pw.toml`-tracked mods, and outlines safe preview/upgrade steps. |
+| `update-mods-check` | `instance_id` (required) | Uses the same `checkModUpdatesForInstance` logic as `check_mod_updates`: skips locked mods (`x-prismlauncher-lock-update`) in a separate section without querying or recommending updates, reports unlocked Modrinth updates, and outlines `dry_run=true`-first `update_mod` steps. |
 
 ---
 

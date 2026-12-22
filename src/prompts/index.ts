@@ -4,7 +4,7 @@ import { z } from "zod";
 import { FileAdapter } from "../adapters/FileAdapter.js";
 import { WebAdapter } from "../adapters/WebAdapter.js";
 import { PrismMcpError } from "../errors.js";
-import { checkModUpdatesForInstance, resolveMetaComponents } from "../tools/platform.js";
+import { checkModUpdatesForInstance, resolveMetaComponents } from "../services/platform.js";
 
 const MAX_PROMPT_MODS = 150;
 const MAX_MODRINTH_UPDATE_CHECKS = 20;

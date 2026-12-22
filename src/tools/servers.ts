@@ -3,12 +3,13 @@ import net from "node:net";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { CliAdapter } from "../adapters/CliAdapter.js";
 import { FileAdapter } from "../adapters/FileAdapter.js";
 import { PrismMcpError } from "../errors.js";
 import { parseServersDat, serializeServersDat, ServerDatEntry } from "../parsers/nbt.js";
 import { assertWithinRoots } from "../safety/pathGuard.js";
 import { moveToTrash, writeFileAtomic } from "./fsHelpers.js";
-import { runTool } from "./helpers.js";
+import { assertInstanceNotRunning, buildRunningWarnings, runTool } from "./helpers.js";
 
 function encodeVarInt(value: number): Buffer {
   const bytes: number[] = [];
@@ -147,7 +148,11 @@ function getServersDatPath(fileAdapter: FileAdapter, instanceId: string) {
   return { inst, filePath };
 }
 
-export function registerServerTools(server: McpServer, fileAdapter: FileAdapter): void {
+export function registerServerTools(
+  server: McpServer,
+  fileAdapter: FileAdapter,
+  cliAdapter?: CliAdapter
+): void {
   server.registerTool(
     "list_servers",
     {
@@ -194,6 +199,7 @@ export function registerServerTools(server: McpServer, fileAdapter: FileAdapter)
         hidden: z.boolean().optional().describe("Whether to hide IP in client UI"),
         accept_textures: z.boolean().optional().describe("Resource pack prompt policy"),
         dry_run: z.boolean().default(true).describe("Preview changes without writing servers.dat"),
+        force: z.boolean().default(false).describe("Allow writing even if the instance JVM is confirmed running"),
       },
       annotations: {
         readOnlyHint: false,
@@ -202,9 +208,23 @@ export function registerServerTools(server: McpServer, fileAdapter: FileAdapter)
       },
     },
     (args) =>
-      runTool(args, (a) => {
+      runTool(args, async (a) => {
         const { inst, filePath } = getServersDatPath(fileAdapter, a.instance_id);
         fileAdapter.assertInstanceWritable(inst);
+
+        const warnings: string[] = [];
+        if (cliAdapter) {
+          const { runningStatus, launchStatus } = await cliAdapter.probeInstanceGuard(inst.summary.id);
+          warnings.push(...buildRunningWarnings(runningStatus, launchStatus.jvm_pid));
+          assertInstanceNotRunning(
+            `modify servers.dat (${a.action})`,
+            inst.summary.id,
+            runningStatus,
+            launchStatus.jvm_pid,
+            a.dry_run,
+            a.force
+          );
+        }
 
         const exists = fs.existsSync(filePath);
         const servers: ServerDatEntry[] = exists ? parseServersDat(fs.readFileSync(filePath)) : [];

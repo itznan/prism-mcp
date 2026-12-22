@@ -11,6 +11,7 @@ import {
   probeOsProcesses,
   ProcessInfo,
   RunningConfidence,
+  RunningPrismStatus,
 } from "../safety/runningGuard.js";
 import { readAccountsAllowlist, redactLogText } from "../safety/secretGuard.js";
 import { FileAdapter } from "./FileAdapter.js";
@@ -140,7 +141,9 @@ function matchesInstanceJvm(proc: ProcessInfo, instanceRoot: string, platform: N
 
 function sanitizeCmdlineEvidence(proc: ProcessInfo): string {
   const { text: redacted } = redactLogText(proc.commandLine);
-  const libMatch = redacted.match(/-Djava\.library\.path=(?:"[^"]+"|\S+)/i);
+  const libMatch = redacted.match(
+    /"-Djava\.library\.path=[^"]+"|-Djava\.library\.path="[^"]+"|-Djava\.library\.path=.*?(?=\s+-|\s+org\.prismlauncher\.EntryPoint|$)/i
+  );
   const entryIdx = redacted.indexOf("org.prismlauncher.EntryPoint");
   let entrySegment = "org.prismlauncher.EntryPoint";
   if (entryIdx !== -1) {
@@ -357,8 +360,9 @@ export class CliAdapter {
     };
   }
 
-  async getLaunchStatus(instanceId: string): Promise<LaunchStatusResult> {
-    const inst = this.fileAdapter.resolveInstance(instanceId);
+  async probeInstanceGuard(
+    instanceId: string
+  ): Promise<{ runningStatus: RunningPrismStatus; launchStatus: LaunchStatusResult }> {
     let processes: ProcessInfo[] = [];
     let probeError: unknown = null;
     try {
@@ -366,11 +370,32 @@ export class CliAdapter {
     } catch (err) {
       probeError = err;
     }
+    const cachedProbe = probeError
+      ? async () => {
+          throw probeError;
+        }
+      : async () => processes;
     const runningStatus = await checkPrismRunning({
       platform: this.platform,
-      probeProcessesFn: probeError ? async () => { throw probeError; } : async () => processes,
+      probeProcessesFn: cachedProbe,
       tmpDir: this.tmpDir,
     });
+    const launchStatus = await this.getLaunchStatusWithProbe(instanceId, processes, probeError, runningStatus);
+    return { runningStatus, launchStatus };
+  }
+
+  async getLaunchStatus(instanceId: string): Promise<LaunchStatusResult> {
+    const { launchStatus } = await this.probeInstanceGuard(instanceId);
+    return launchStatus;
+  }
+
+  private async getLaunchStatusWithProbe(
+    instanceId: string,
+    processes: ProcessInfo[],
+    probeError: unknown,
+    runningStatus: RunningPrismStatus
+  ): Promise<LaunchStatusResult> {
+    const inst = this.fileAdapter.resolveInstance(instanceId);
 
     const gameLatest = path.join(inst.gameRoot, "logs", "latest.log");
     const launcherLog = this.resolveLauncherLogPath();

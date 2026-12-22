@@ -9,7 +9,7 @@ import { buildZipBuffer, extractZipEntries, inspectZipArchive } from "../parsers
 import { updateLevelDatName } from "../parsers/nbt.js";
 import { assertWithinRoots } from "../safety/pathGuard.js";
 import { collectFilesForZip, moveToTrash, writeFileAtomic } from "./fsHelpers.js";
-import { buildRunningWarnings, paginate, runTool } from "./helpers.js";
+import { assertInstanceNotRunning, buildRunningWarnings, paginate, runTool } from "./helpers.js";
 
 function resolveWorldDir(fileAdapter: FileAdapter, instanceId: string, worldFolder: string) {
   const inst = fileAdapter.resolveInstance(instanceId);
@@ -69,6 +69,7 @@ export function registerWorldTools(
         new_folder: z.string().min(1).describe("Destination world folder name inside saves/"),
         new_name: z.string().min(1).optional().describe("Optional new display LevelName to write into level.dat"),
         dry_run: z.boolean().default(true).describe("Preview the copy without writing files"),
+        force: z.boolean().default(false).describe("Allow proceeding even if the instance JVM is confirmed running"),
       },
       annotations: {
         readOnlyHint: false,
@@ -77,7 +78,7 @@ export function registerWorldTools(
       },
     },
     (args) =>
-      runTool(args, (a) => {
+      runTool(args, async (a) => {
         const { inst, savesDir, safeFolder, worldDir } = resolveWorldDir(fileAdapter, a.instance_id, a.world);
         fileAdapter.assertInstanceWritable(inst);
         const destFolder = fileAdapter.assertSafeSingleSegment(a.new_folder, "destination world folder");
@@ -87,6 +88,20 @@ export function registerWorldTools(
           throw new PrismMcpError("WORLD_EXISTS", `Destination world '${destFolder}' already exists.`);
         }
 
+        const warnings: string[] = [];
+        if (cliAdapter) {
+          const { runningStatus, launchStatus } = await cliAdapter.probeInstanceGuard(inst.summary.id);
+          warnings.push(...buildRunningWarnings(runningStatus, launchStatus.jvm_pid));
+          assertInstanceNotRunning(
+            `copy world '${safeFolder}'`,
+            inst.summary.id,
+            runningStatus,
+            launchStatus.jvm_pid,
+            a.dry_run,
+            a.force
+          );
+        }
+
         if (a.dry_run) {
           return {
             dry_run: true,
@@ -94,6 +109,7 @@ export function registerWorldTools(
             source_folder: safeFolder,
             dest_folder: destFolder,
             new_name: a.new_name ?? null,
+            warnings,
           };
         }
 
@@ -153,9 +169,17 @@ export function registerWorldTools(
 
         const warnings: string[] = [];
         if (cliAdapter) {
-          const running = await cliAdapter.checkRunningStatus();
-          warnings.push(...buildRunningWarnings(running));
-          if ((running.confidence === "confirmed" || running.running === "unknown") && !a.force && !a.dry_run) {
+          const { runningStatus, launchStatus } = await cliAdapter.probeInstanceGuard(inst.summary.id);
+          warnings.push(...buildRunningWarnings(runningStatus, launchStatus.jvm_pid));
+          assertInstanceNotRunning(
+            `rename world '${safeFolder}'`,
+            inst.summary.id,
+            runningStatus,
+            launchStatus.jvm_pid,
+            a.dry_run,
+            a.force
+          );
+          if (runningStatus.confidence === "confirmed" && !a.force && !a.dry_run) {
             throw new PrismMcpError("PRISM_RUNNING", warnings.join(" ") || "Prism Launcher is running; pass force=true.");
           }
         }
@@ -220,9 +244,17 @@ export function registerWorldTools(
 
         const warnings: string[] = [];
         if (cliAdapter) {
-          const running = await cliAdapter.checkRunningStatus();
-          warnings.push(...buildRunningWarnings(running));
-          if ((running.confidence === "confirmed" || running.running === "unknown") && !a.force && !a.dry_run) {
+          const { runningStatus, launchStatus } = await cliAdapter.probeInstanceGuard(inst.summary.id);
+          warnings.push(...buildRunningWarnings(runningStatus, launchStatus.jvm_pid));
+          assertInstanceNotRunning(
+            `delete world '${safeFolder}'`,
+            inst.summary.id,
+            runningStatus,
+            launchStatus.jvm_pid,
+            a.dry_run,
+            a.force
+          );
+          if (runningStatus.confidence === "confirmed" && !a.force && !a.dry_run) {
             throw new PrismMcpError("PRISM_RUNNING", warnings.join(" ") || "Prism Launcher is running; pass force=true.");
           }
         }
@@ -326,6 +358,7 @@ export function registerWorldTools(
           .describe("Output .zip path inside dataDir (defaults to <dataDir>/exports/<instance>-<world>.zip)"),
         overwrite: z.boolean().default(false).describe("Allow overwriting an existing output file"),
         dry_run: z.boolean().default(true).describe("Preview export without writing the .zip"),
+        force: z.boolean().default(false).describe("Allow exporting even if the instance JVM is confirmed running"),
       },
       annotations: {
         readOnlyHint: false,
@@ -334,7 +367,7 @@ export function registerWorldTools(
       },
     },
     (args) =>
-      runTool(args, (a) => {
+      runTool(args, async (a) => {
         const { inst, safeFolder, worldDir } = resolveWorldDir(fileAdapter, a.instance_id, a.world);
         const dataDir = fileAdapter.getDataDir();
         const destPath = a.output_path
@@ -343,6 +376,20 @@ export function registerWorldTools(
         assertWithinRoots(destPath, [dataDir]);
         if (fs.existsSync(destPath) && !a.overwrite) {
           throw new PrismMcpError("FILE_EXISTS", `Output file already exists: ${destPath} (pass overwrite=true).`);
+        }
+
+        const warnings: string[] = [];
+        if (cliAdapter) {
+          const { runningStatus, launchStatus } = await cliAdapter.probeInstanceGuard(inst.summary.id);
+          warnings.push(...buildRunningWarnings(runningStatus, launchStatus.jvm_pid));
+          assertInstanceNotRunning(
+            `export world '${safeFolder}'`,
+            inst.summary.id,
+            runningStatus,
+            launchStatus.jvm_pid,
+            a.dry_run,
+            a.force
+          );
         }
 
         const files = collectFilesForZip(worldDir, safeFolder);
@@ -356,6 +403,7 @@ export function registerWorldTools(
             output_path: destPath,
             file_count: files.length,
             uncompressed_bytes: totalBytes,
+            warnings,
           };
         }
 

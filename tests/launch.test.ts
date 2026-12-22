@@ -506,4 +506,63 @@ describe("OS process parsers & get_launch_status", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("preserves full -Djava.library.path with spaces (quoted and unquoted) for '26.3 Fabric' while keeping redaction", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prism-263-fabric-"));
+    try {
+      const instRoot = path.join(tmp, "instances", "26.3 Fabric");
+      fs.mkdirSync(instRoot, { recursive: true });
+      fs.writeFileSync(path.join(instRoot, "instance.cfg"), "[General]\nInstanceType=OneSix\nname=26.3 Fabric\n", "utf8");
+      fs.writeFileSync(
+        path.join(instRoot, "mmc-pack.json"),
+        JSON.stringify({ formatVersion: 1, components: [{ uid: "net.minecraft", version: "26.3" }] }),
+        "utf8"
+      );
+      const nativesPath = path.join(instRoot, "natives");
+
+      const config = resolveConfig({ env: { PRISM_DATA_DIR: tmp, PRISM_BIN: "/mock/prism" } });
+      const fileAdapter = new FileAdapter(config);
+
+      // Quoted "-Djava.library.path=..." with spaces + token to verify redaction
+      const cliQuoted = new CliAdapter(config, fileAdapter, {
+        platform: "win32",
+        binaryExistsFn: () => true,
+        tmpDir: path.join(tmp, "empty-tmp"),
+        probeProcessesFn: async () => [
+          {
+            pid: 1111,
+            name: "javaw.exe",
+            commandLine: `javaw.exe "-Djava.library.path=${nativesPath}" -cp foo.jar org.prismlauncher.EntryPoint --accessToken FAKE_SECRET_TOKEN_999`,
+          },
+        ],
+      });
+      const quotedStatus = await cliQuoted.getLaunchStatus("26.3 Fabric");
+      expect(quotedStatus.jvm_pid).toBe(1111);
+      expect(quotedStatus.evidence[0]).toContain(`"-Djava.library.path=${nativesPath}"`);
+      expect(quotedStatus.evidence[0]).not.toContain("FAKE_SECRET_TOKEN_999");
+      expect(quotedStatus.evidence[0]).toContain("[REDACTED]");
+
+      // Unquoted -Djava.library.path=... with spaces (matching Windows PrismLauncher output)
+      const unquotedNatives = nativesPath.replace(/\\/g, "/");
+      const cliUnquoted = new CliAdapter(config, fileAdapter, {
+        platform: "win32",
+        binaryExistsFn: () => true,
+        tmpDir: path.join(tmp, "empty-tmp"),
+        probeProcessesFn: async () => [
+          {
+            pid: 2222,
+            name: "javaw.exe",
+            commandLine: `javaw.exe -Djava.library.path=${unquotedNatives} -cp foo.jar org.prismlauncher.EntryPoint --accessToken FAKE_SECRET_TOKEN_888`,
+          },
+        ],
+      });
+      const unquotedStatus = await cliUnquoted.getLaunchStatus("26.3 Fabric");
+      expect(unquotedStatus.jvm_pid).toBe(2222);
+      expect(unquotedStatus.evidence[0]).toContain(`-Djava.library.path=${unquotedNatives}`);
+      expect(unquotedStatus.evidence[0]).not.toContain("FAKE_SECRET_TOKEN_888");
+      expect(unquotedStatus.evidence[0]).toContain("[REDACTED]");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

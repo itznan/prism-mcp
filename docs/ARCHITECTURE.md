@@ -1,5 +1,7 @@
 # Prism Launcher MCP Server (`prism-mcp`) — Architecture
 
+> **v0.3.0 Current-State Note:** The sections below preserve the original v1 (19-tool) architecture design as historical context. As of **v0.3.0**, `prism-mcp` registers **64 tools**, **5 resources/templates**, and **3 prompts**, adds `src/services/platform.ts` (shared `resolveMetaComponents`, `checkModUpdatesForInstance`, and Modrinth install helpers), splits `src/tools/platform.ts` into `platformSearch.ts`, `platformInstall.ts`, and `platformModpacks.ts`, adds `worlds.ts`, `servers.ts`, `options.ts`, `screenshots.ts`, `instanceConfig.ts` (including `install_loader`), `globalSettings.ts`, `extras.ts`, and `fsHelpers.ts`, and uses `cliAdapter.probeInstanceGuard()` + shared `assertInstanceNotRunning()` (single process probe per call; refuses on running JVM or unknown probe status unless `dry_run=true` or `force=true`). See [README.md](../README.md) and [FEATURES.md](./FEATURES.md) for the full current catalog.
+
 ## 1. Overview
 
 `prism-mcp` is a local Model Context Protocol (MCP) server written in TypeScript (Node 20+) that enables AI agents to inspect, configure, diagnose, and launch Minecraft instances managed by [Prism Launcher](https://prismlauncher.org/).

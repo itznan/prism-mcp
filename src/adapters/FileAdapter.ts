@@ -59,7 +59,7 @@ export interface InstanceSummary {
   readonly: boolean;
 }
 
-export type ModFolderKind = "mods" | "coremods" | "nilmods" | "resourcepacks" | "shaderpacks" | "datapacks";
+export type ModFolderKind = "mods" | "coremods" | "nilmods" | "resourcepacks" | "shaderpacks" | "datapacks" | "texturepacks";
 export type DownloadableFolderKind = "mods" | "resourcepacks" | "shaderpacks" | "datapacks";
 
 const MAX_CONFIG_READ_BYTES = 1024 * 1024;
@@ -1096,6 +1096,7 @@ export class FileAdapter {
     if (folder === "resourcepacks") return "Call list_resourcepacks to inspect filenames.";
     if (folder === "shaderpacks") return "Call list_shaderpacks to inspect filenames.";
     if (folder === "datapacks") return "Call list_datapacks to inspect filenames.";
+    if (folder === "texturepacks") return "Call list_texturepacks to inspect filenames.";
     return "Call list_mods to inspect filenames.";
   }
 

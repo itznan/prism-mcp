@@ -3,7 +3,7 @@ import { z } from "zod";
 import { CliAdapter } from "../adapters/CliAdapter.js";
 import { FileAdapter } from "../adapters/FileAdapter.js";
 import { PrismMcpError } from "../errors.js";
-import { buildRunningWarnings, paginate, runTool } from "./helpers.js";
+import { assertInstanceNotRunning, buildRunningWarnings, paginate, runTool } from "./helpers.js";
 
 export function registerResourceTools(
   server: McpServer,
@@ -166,13 +166,13 @@ export function registerResourceTools(
     "toggle_mod",
     {
       description:
-        "Enable, disable, or toggle a mod, resource pack, shader pack, or datapack by adding or removing '.disabled'. Idempotent when action='enable' or 'disable'. Allowed while Prism/game runs (warns; reports OS lock errors clearly on Windows).",
+        "Enable, disable, or toggle a mod, resource pack, shader pack, texture pack, or datapack by adding or removing '.disabled'. Idempotent when action='enable' or 'disable'. Refuses if the target instance's Minecraft JVM is confirmed running unless force=true; warns if only Prism Launcher is running.",
       inputSchema: {
         instance_id: z.string().min(1).describe("Instance directory ID or UUID"),
         filename: z.string().min(1).describe("Exact filename (including .disabled if currently disabled)"),
         action: z.enum(["enable", "disable", "toggle"]).default("toggle").describe("Toggle action"),
         folder: z
-          .enum(["mods", "coremods", "nilmods", "resourcepacks", "shaderpacks", "datapacks"])
+          .enum(["mods", "coremods", "nilmods", "resourcepacks", "shaderpacks", "datapacks", "texturepacks"])
           .default("mods")
           .describe("Target pack folder"),
         world: z
@@ -180,6 +180,10 @@ export function registerResourceTools(
           .min(1)
           .optional()
           .describe("Optional world folder name inside saves/ when folder='datapacks'"),
+        force: z
+          .boolean()
+          .default(false)
+          .describe("Allow toggling even if the target instance's Minecraft JVM is confirmed running"),
       },
       annotations: {
         readOnlyHint: false,
@@ -189,9 +193,16 @@ export function registerResourceTools(
     },
     (args) =>
       runTool(args, async (a) => {
-        const runningStatus = await cliAdapter.checkRunningStatus();
-        const launchStatus = await cliAdapter.getLaunchStatus(a.instance_id);
+        const { runningStatus, launchStatus } = await cliAdapter.probeInstanceGuard(a.instance_id);
         const warnings = buildRunningWarnings(runningStatus, launchStatus.jvm_pid);
+        assertInstanceNotRunning(
+          `toggle '${a.filename}'`,
+          a.instance_id,
+          runningStatus,
+          launchStatus.jvm_pid,
+          false,
+          a.force
+        );
         const res = fileAdapter.toggleMod(a.instance_id, a.filename, a.action, a.folder, a.world);
         return {
           ...res,
@@ -204,12 +215,12 @@ export function registerResourceTools(
     "delete_mod",
     {
       description:
-        "Safely remove a mod, resource pack, shader pack, or datapack (plus matching .pw.toml metadata). Defaults to dry_run=true. By default moves targets into <dataDir>/.prism-mcp-trash/<ISO-timestamp>-<name>/ via atomic rename; permanent=true requires dry_run=false and exact confirm_name. Refuses if Prism Launcher running status is unknown (process probe failed) unless force=true.",
+        "Safely remove a mod, resource pack, shader pack, texture pack, or datapack (plus matching .pw.toml metadata). Defaults to dry_run=true. By default moves targets into <dataDir>/.prism-mcp-trash/<ISO-timestamp>-<name>/ via atomic rename; permanent=true requires dry_run=false and exact confirm_name. Refuses if the target instance's Minecraft JVM is confirmed running or if Prism Launcher running status is unknown (process probe failed) unless force=true; warns if only Prism Launcher is running. dry_run=true always succeeds.",
       inputSchema: {
         instance_id: z.string().min(1).describe("Instance directory ID or UUID"),
         filename: z.string().min(1).describe("Exact filename to remove"),
         folder: z
-          .enum(["mods", "coremods", "nilmods", "resourcepacks", "shaderpacks", "datapacks"])
+          .enum(["mods", "coremods", "nilmods", "resourcepacks", "shaderpacks", "datapacks", "texturepacks"])
           .default("mods")
           .describe("Target folder"),
         world: z
@@ -226,7 +237,7 @@ export function registerResourceTools(
         force: z
           .boolean()
           .default(false)
-          .describe("Allow deletion even if Prism Launcher running status is unknown (process probe failed)"),
+          .describe("Allow deletion even if the instance JVM is running or Prism running status is unknown"),
       },
       annotations: {
         readOnlyHint: false,
@@ -236,16 +247,16 @@ export function registerResourceTools(
     },
     (args) =>
       runTool(args, async (a) => {
-        const runningStatus = await cliAdapter.checkRunningStatus();
-        const launchStatus = await cliAdapter.getLaunchStatus(a.instance_id);
+        const { runningStatus, launchStatus } = await cliAdapter.probeInstanceGuard(a.instance_id);
         const warnings = buildRunningWarnings(runningStatus, launchStatus.jvm_pid);
-        if (!a.dry_run && !a.force && (runningStatus.running === "unknown" || runningStatus.confidence === "unknown")) {
-          throw new PrismMcpError(
-            "RUNNING_STATUS_UNKNOWN",
-            `Refusing to delete '${a.filename}' because Prism Launcher running status is unknown (${runningStatus.note}).`,
-            "Ensure Prism Launcher and Minecraft are closed and pass force=true to override."
-          );
-        }
+        assertInstanceNotRunning(
+          `delete '${a.filename}'`,
+          a.instance_id,
+          runningStatus,
+          launchStatus.jvm_pid,
+          a.dry_run,
+          a.force
+        );
         const res = fileAdapter.deleteMod(a.instance_id, a.filename, {
           folder: a.folder,
           world: a.world,

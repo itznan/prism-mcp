@@ -1,4 +1,4 @@
-import { formatToolError } from "../errors.js";
+import { formatToolError, PrismMcpError } from "../errors.js";
 import { RunningPrismStatus } from "../safety/runningGuard.js";
 
 export function paginate<T>(items: readonly T[], limit: number, offset: number): {
@@ -33,6 +33,31 @@ export function buildRunningWarnings(status: RunningPrismStatus, jvmPid: number 
     warnings.push(status.note);
   }
   return warnings;
+}
+
+export function assertInstanceNotRunning(
+  action: string,
+  instanceId: string,
+  runningStatus: RunningPrismStatus,
+  jvmPid: number | null,
+  dryRun: boolean,
+  force: boolean
+): void {
+  if (dryRun || force) return;
+  if (jvmPid !== null) {
+    throw new PrismMcpError(
+      "INSTANCE_RUNNING",
+      `Refusing to ${action} because instance '${instanceId}' Minecraft JVM (PID ${jvmPid}) is currently running.`,
+      "Stop the Minecraft instance first or pass force=true to override."
+    );
+  }
+  if (runningStatus.running === "unknown" || runningStatus.confidence === "unknown") {
+    throw new PrismMcpError(
+      "RUNNING_STATUS_UNKNOWN",
+      `Refusing to ${action} because running status for instance '${instanceId}' could not be checked (${runningStatus.note}).`,
+      "Ensure Prism Launcher and Minecraft are closed and pass force=true to override."
+    );
+  }
 }
 
 export function toolSuccess<T extends Record<string, unknown>>(payload: T) {

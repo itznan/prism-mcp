@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../src/index.js";
+import { CliAdapter } from "../src/adapters/CliAdapter.js";
+import { FileAdapter } from "../src/adapters/FileAdapter.js";
 import { PrismConfig } from "../src/config.js";
 import { parseLevelDat, parseServersDat, serializeServersDat, updateLevelDatName } from "../src/parsers/nbt.js";
 
@@ -25,7 +27,13 @@ function makeTempPrismDir(): PrismConfig {
 }
 
 async function connectTestClient(config: PrismConfig) {
-  const server = createServer(config);
+  const fileAdapter = new FileAdapter(config);
+  const cliAdapter = new CliAdapter(config, fileAdapter, {
+    binaryExistsFn: () => true,
+    probeProcessesFn: async () => [],
+    tmpDir: path.join(config.dataDir, "mock-tmp"),
+  });
+  const server = createServer(config, { fileAdapter, cliAdapter });
   const client = new Client({ name: "test-client", version: "1.0.0" });
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverT), client.connect(clientT)]);
@@ -277,5 +285,427 @@ describe("New Prism MCP tools", () => {
     }
 
     await client.close();
+  });
+
+  it("supports texturepacks in toggle_mod and delete_mod (toggle, trash, restore, running-status refusal)", async () => {
+    const config = makeTempPrismDir();
+    const instId = "fabric-1.21.4";
+    const tpDir = path.join(config.dataDir, "instances", instId, "minecraft", "texturepacks");
+    fs.mkdirSync(tpDir, { recursive: true });
+    const packName = "retro-pack.zip";
+    const packPath = path.join(tpDir, packName);
+    fs.writeFileSync(packPath, Buffer.from("PK\x03\x04texturepack"));
+
+    const fileAdapter = new FileAdapter(config);
+    const cliIdle = new CliAdapter(config, fileAdapter, {
+      binaryExistsFn: () => true,
+      probeProcessesFn: async () => [],
+      tmpDir: path.join(config.dataDir, "mock-tmp"),
+    });
+    const server = createServer(config, { fileAdapter, cliAdapter: cliIdle });
+    const client = new Client({ name: "tp-test-client", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      // 1. Disable then re-enable via toggle_mod
+      const disabled = parseResult(
+        await client.callTool({
+          name: "toggle_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: packName, action: "disable" },
+        })
+      );
+      expect(disabled.isError).toBe(false);
+      expect(disabled.data.enabled).toBe(false);
+      expect(fs.existsSync(`${packPath}.disabled`)).toBe(true);
+
+      const enabled = parseResult(
+        await client.callTool({
+          name: "toggle_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: `${packName}.disabled`, action: "enable" },
+        })
+      );
+      expect(enabled.isError).toBe(false);
+      expect(enabled.data.enabled).toBe(true);
+      expect(fs.existsSync(packPath)).toBe(true);
+
+      // 2. Delete to trash (dry_run first, then real)
+      const delDry = parseResult(
+        await client.callTool({
+          name: "delete_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: packName, dry_run: true },
+        })
+      );
+      expect(delDry.isError).toBe(false);
+      expect(fs.existsSync(packPath)).toBe(true);
+
+      const delReal = parseResult(
+        await client.callTool({
+          name: "delete_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: packName, dry_run: false },
+        })
+      );
+      expect(delReal.isError).toBe(false);
+      expect(fs.existsSync(packPath)).toBe(false);
+
+      // 3. Restore from trash
+      const trashPath = delReal.data.trash_path as string;
+      expect(typeof trashPath).toBe("string");
+      expect(fs.existsSync(trashPath)).toBe(true);
+      fs.renameSync(trashPath, packPath);
+      expect(fs.existsSync(packPath)).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+
+    // 4. Refuse delete_mod when running status is unknown (process probe fails) unless force=true
+    const cliUnknown = new CliAdapter(config, fileAdapter, {
+      binaryExistsFn: () => true,
+      probeProcessesFn: async () => {
+        throw new Error("process probe failed");
+      },
+      tmpDir: path.join(config.dataDir, "mock-tmp"),
+    });
+    const server2 = createServer(config, { fileAdapter, cliAdapter: cliUnknown });
+    const client2 = new Client({ name: "tp-unknown-client", version: "1.0.0" });
+    const [ct2, st2] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server2.connect(st2), client2.connect(ct2)]);
+
+    try {
+      const refused = parseResult(
+        await client2.callTool({
+          name: "delete_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: packName, dry_run: false },
+        })
+      );
+      expect(refused.isError).toBe(true);
+      expect(String(refused.data.raw ?? "")).toContain("RUNNING_STATUS_UNKNOWN");
+      expect(fs.existsSync(packPath)).toBe(true);
+    } finally {
+      await client2.close();
+      await server2.close();
+    }
+
+    // 5. Confirmed running Prism + instance JVM: refuse toggle_mod & delete_mod unless force=true; dry_run still works
+    const instRoot = path.join(config.dataDir, "instances", instId);
+    const cliJvmRunning = new CliAdapter(config, fileAdapter, {
+      binaryExistsFn: () => true,
+      probeProcessesFn: async () => [
+        { pid: 4242, name: "prismlauncher.exe", commandLine: "C:\\PrismLauncher\\prismlauncher.exe" },
+        {
+          pid: 5151,
+          name: "javaw.exe",
+          commandLine: `javaw.exe -Djava.library.path=${path.join(instRoot, "natives")} org.prismlauncher.EntryPoint`,
+        },
+      ],
+      tmpDir: path.join(config.dataDir, "mock-tmp"),
+    });
+    const server3 = createServer(config, { fileAdapter, cliAdapter: cliJvmRunning });
+    const client3 = new Client({ name: "tp-running-client", version: "1.0.0" });
+    const [ct3, st3] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server3.connect(st3), client3.connect(ct3)]);
+
+    try {
+      const togRefused = parseResult(
+        await client3.callTool({
+          name: "toggle_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: packName, action: "disable" },
+        })
+      );
+      expect(togRefused.isError).toBe(true);
+      expect(String(togRefused.data.raw ?? "")).toContain("INSTANCE_RUNNING");
+      expect(fs.existsSync(packPath)).toBe(true);
+
+      const delRefused = parseResult(
+        await client3.callTool({
+          name: "delete_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: packName, dry_run: false },
+        })
+      );
+      expect(delRefused.isError).toBe(true);
+      expect(String(delRefused.data.raw ?? "")).toContain("INSTANCE_RUNNING");
+      expect(fs.existsSync(packPath)).toBe(true);
+
+      // dry_run still works while JVM is running
+      const delDryWhileRunning = parseResult(
+        await client3.callTool({
+          name: "delete_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: packName, dry_run: true },
+        })
+      );
+      expect(delDryWhileRunning.isError).toBe(false);
+      expect((delDryWhileRunning.data.warnings as string[]).some((w) => w.includes("5151"))).toBe(true);
+
+      // force=true overrides JVM refusal for both
+      const togForced = parseResult(
+        await client3.callTool({
+          name: "toggle_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: packName, action: "disable", force: true },
+        })
+      );
+      expect(togForced.isError).toBe(false);
+      expect(fs.existsSync(`${packPath}.disabled`)).toBe(true);
+
+      const delForced = parseResult(
+        await client3.callTool({
+          name: "delete_mod",
+          arguments: {
+            instance_id: instId,
+            folder: "texturepacks",
+            filename: `${packName}.disabled`,
+            dry_run: false,
+            force: true,
+          },
+        })
+      );
+      expect(delForced.isError).toBe(false);
+      expect(fs.existsSync(`${packPath}.disabled`)).toBe(false);
+      fs.renameSync(delForced.data.trash_path as string, packPath);
+    } finally {
+      await client3.close();
+      await server3.close();
+    }
+
+    // 6. Only Prism Launcher running (no instance JVM): keep warning and proceed
+    const cliPrismOnly = new CliAdapter(config, fileAdapter, {
+      binaryExistsFn: () => true,
+      probeProcessesFn: async () => [
+        { pid: 4242, name: "prismlauncher.exe", commandLine: "C:\\PrismLauncher\\prismlauncher.exe" },
+      ],
+      tmpDir: path.join(config.dataDir, "mock-tmp"),
+    });
+    const server4 = createServer(config, { fileAdapter, cliAdapter: cliPrismOnly });
+    const client4 = new Client({ name: "tp-prism-only-client", version: "1.0.0" });
+    const [ct4, st4] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server4.connect(st4), client4.connect(ct4)]);
+
+    try {
+      const togPrismOnly = parseResult(
+        await client4.callTool({
+          name: "toggle_mod",
+          arguments: { instance_id: instId, folder: "texturepacks", filename: packName, action: "disable" },
+        })
+      );
+      expect(togPrismOnly.isError).toBe(false);
+      expect((togPrismOnly.data.warnings as string[]).some((w) => w.includes("4242"))).toBe(true);
+
+      const delPrismOnly = parseResult(
+        await client4.callTool({
+          name: "delete_mod",
+          arguments: {
+            instance_id: instId,
+            folder: "texturepacks",
+            filename: `${packName}.disabled`,
+            dry_run: false,
+          },
+        })
+      );
+      expect(delPrismOnly.isError).toBe(false);
+      expect((delPrismOnly.data.warnings as string[]).some((w) => w.includes("4242"))).toBe(true);
+      expect(fs.existsSync(delPrismOnly.data.trash_path as string)).toBe(true);
+    } finally {
+      await client4.close();
+      await server4.close();
+    }
+  });
+
+  it("enforces INSTANCE_RUNNING guard on worlds, options, servers, install_mod, and update_mod", async () => {
+    const config = makeTempPrismDir();
+    const instId = "fabric-1.21.4";
+    const instRoot = path.join(config.dataDir, "instances", instId);
+    const savesDir = path.join(instRoot, "minecraft", "saves");
+    const worldName = fs.existsSync(savesDir)
+      ? fs.readdirSync(savesDir).find((n) => fs.statSync(path.join(savesDir, n)).isDirectory())
+      : undefined;
+
+    const fileAdapter = new FileAdapter(config);
+    const cliJvmRunning = new CliAdapter(config, fileAdapter, {
+      binaryExistsFn: () => true,
+      probeProcessesFn: async () => [
+        {
+          pid: 6262,
+          name: "javaw.exe",
+          commandLine: `javaw.exe -Djava.library.path=${path.join(instRoot, "natives")} org.prismlauncher.EntryPoint`,
+        },
+      ],
+      tmpDir: path.join(config.dataDir, "mock-tmp"),
+    });
+    const server = createServer(config, { fileAdapter, cliAdapter: cliJvmRunning });
+    const client = new Client({ name: "jvm-guard-client", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      // Worlds (delete_world, rename_world, copy_world, export_world)
+      if (worldName) {
+        for (const call of [
+          { name: "delete_world", arguments: { instance_id: instId, world: worldName, dry_run: false } },
+          { name: "rename_world", arguments: { instance_id: instId, world: worldName, new_name: "New", dry_run: false } },
+          { name: "copy_world", arguments: { instance_id: instId, world: worldName, new_folder: `${worldName}-c`, dry_run: false } },
+          { name: "export_world", arguments: { instance_id: instId, world: worldName, dry_run: false } },
+        ]) {
+          const refused = parseResult(await client.callTool(call));
+          expect(refused.isError, `${call.name} should refuse when JVM is running`).toBe(true);
+          expect(String(refused.data.raw ?? "")).toContain("INSTANCE_RUNNING");
+
+          const dry = parseResult(
+            await client.callTool({ name: call.name, arguments: { ...call.arguments, dry_run: true } })
+          );
+          expect(dry.isError, `${call.name} dry_run should succeed`).toBe(false);
+        }
+      }
+
+      // install_mod & update_mod
+      const installRefused = parseResult(
+        await client.callTool({ name: "install_mod", arguments: { instance_id: instId, project_id: "sodium", dry_run: false } })
+      );
+      expect(installRefused.isError).toBe(true);
+      expect(String(installRefused.data.raw ?? "")).toContain("INSTANCE_RUNNING");
+
+      const updateRefused = parseResult(
+        await client.callTool({ name: "update_mod", arguments: { instance_id: instId, dry_run: false } })
+      );
+      expect(updateRefused.isError).toBe(true);
+      expect(String(updateRefused.data.raw ?? "")).toContain("INSTANCE_RUNNING");
+
+      // write_game_options (read_game_options still works; dry_run & force=true work)
+      const optRead = parseResult(
+        await client.callTool({ name: "read_game_options", arguments: { instance_id: instId } })
+      );
+      expect(optRead.isError).toBe(false);
+
+      const optRefused = parseResult(
+        await client.callTool({
+          name: "write_game_options",
+          arguments: { instance_id: instId, set: { fov: "0.7" }, dry_run: false },
+        })
+      );
+      expect(optRefused.isError).toBe(true);
+      expect(String(optRefused.data.raw ?? "")).toContain("INSTANCE_RUNNING");
+
+      const optDry = parseResult(
+        await client.callTool({
+          name: "write_game_options",
+          arguments: { instance_id: instId, set: { fov: "0.7" }, dry_run: true },
+        })
+      );
+      expect(optDry.isError).toBe(false);
+
+      const optForced = parseResult(
+        await client.callTool({
+          name: "write_game_options",
+          arguments: { instance_id: instId, set: { fov: "0.7" }, dry_run: false, force: true },
+        })
+      );
+      expect(optForced.isError).toBe(false);
+
+      // manage_servers (list_servers still works; dry_run & force=true work)
+      const srvList = parseResult(
+        await client.callTool({ name: "list_servers", arguments: { instance_id: instId } })
+      );
+      expect(srvList.isError).toBe(false);
+
+      const srvRefused = parseResult(
+        await client.callTool({
+          name: "manage_servers",
+          arguments: { instance_id: instId, action: "add", name: "S", ip: "127.0.0.1", dry_run: false },
+        })
+      );
+      expect(srvRefused.isError).toBe(true);
+      expect(String(srvRefused.data.raw ?? "")).toContain("INSTANCE_RUNNING");
+
+      const srvDry = parseResult(
+        await client.callTool({
+          name: "manage_servers",
+          arguments: { instance_id: instId, action: "add", name: "S", ip: "127.0.0.1", dry_run: true },
+        })
+      );
+      expect(srvDry.isError).toBe(false);
+
+      const srvForced = parseResult(
+        await client.callTool({
+          name: "manage_servers",
+          arguments: { instance_id: instId, action: "add", name: "S", ip: "127.0.0.1", dry_run: false, force: true },
+        })
+      );
+      expect(srvForced.isError).toBe(false);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("refuses with RUNNING_STATUS_UNKNOWN on probe failure/timeout and probes only once per call", async () => {
+    const config = makeTempPrismDir();
+    const instId = "fabric-1.21.4";
+    const fileAdapter = new FileAdapter(config);
+
+    let probeCalls = 0;
+    const cliFail = new CliAdapter(config, fileAdapter, {
+      binaryExistsFn: () => true,
+      probeProcessesFn: async () => {
+        probeCalls += 1;
+        throw new Error("Command failed: powershell.exe timed out after 5000ms");
+      },
+      tmpDir: path.join(config.dataDir, "mock-tmp"),
+    });
+    const server = createServer(config, { fileAdapter, cliAdapter: cliFail });
+    const client = new Client({ name: "probe-fail-client", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      // Probe failure refuses with RUNNING_STATUS_UNKNOWN and calls probeProcessesFn exactly once
+      probeCalls = 0;
+      const optRefused = parseResult(
+        await client.callTool({
+          name: "write_game_options",
+          arguments: { instance_id: instId, set: { fov: "0.8" }, dry_run: false },
+        })
+      );
+      expect(optRefused.isError).toBe(true);
+      expect(String(optRefused.data.raw ?? "")).toContain("RUNNING_STATUS_UNKNOWN");
+      expect(String(optRefused.data.raw ?? "")).toContain("could not be checked");
+      expect(probeCalls).toBe(1);
+
+      // dry_run still succeeds
+      probeCalls = 0;
+      const optDry = parseResult(
+        await client.callTool({
+          name: "write_game_options",
+          arguments: { instance_id: instId, set: { fov: "0.8" }, dry_run: true },
+        })
+      );
+      expect(optDry.isError).toBe(false);
+      expect(probeCalls).toBe(1);
+
+      // force=true overrides unknown status
+      probeCalls = 0;
+      const optForced = parseResult(
+        await client.callTool({
+          name: "write_game_options",
+          arguments: { instance_id: instId, set: { fov: "0.8" }, dry_run: false, force: true },
+        })
+      );
+      expect(optForced.isError).toBe(false);
+      expect(probeCalls).toBe(1);
+
+      // manage_servers & install_mod & update_mod also refuse and probe once
+      for (const call of [
+        { name: "manage_servers", arguments: { instance_id: instId, action: "add", name: "S", ip: "127.0.0.1", dry_run: false } },
+        { name: "install_mod", arguments: { instance_id: instId, project_id: "sodium", dry_run: false } },
+        { name: "update_mod", arguments: { instance_id: instId, dry_run: false } },
+      ]) {
+        probeCalls = 0;
+        const refused = parseResult(await client.callTool(call));
+        expect(refused.isError, `${call.name} should refuse on probe timeout`).toBe(true);
+        expect(String(refused.data.raw ?? "")).toContain("RUNNING_STATUS_UNKNOWN");
+        expect(probeCalls, `${call.name} should probe only once`).toBe(1);
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });
